@@ -43,6 +43,16 @@ public class TaskResultPayload implements Serializable {
         this.errorMessage = errorMessage;
     }
 
+    private long durationMs = 0;
+
+    /**
+     * Full constructor for TaskResultPayload including duration.
+     */
+    public TaskResultPayload(String jobId, String taskId, boolean success, byte[] outputData, String errorMessage, long durationMs) {
+        this(jobId, taskId, success, outputData, errorMessage);
+        this.durationMs = durationMs;
+    }
+
     public String getJobId() {
         return jobId;
     }
@@ -61,6 +71,14 @@ public class TaskResultPayload implements Serializable {
 
     public String getErrorMessage() {
         return errorMessage;
+    }
+
+    public long getDurationMs() {
+        return durationMs;
+    }
+
+    public void setDurationMs(long durationMs) {
+        this.durationMs = durationMs;
     }
 
     @Override

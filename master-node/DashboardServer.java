@@ -163,6 +163,8 @@ public class DashboardServer {
             sb.append("\"blenderInstalled\":").append(w.isBlenderInstalled()).append(",");
             sb.append("\"blenderVersion\":\"").append(escapeJson(w.getBlenderVersion())).append("\",");
             sb.append("\"taskAssignmentEnabled\":").append(w.isTaskAssignmentEnabled()).append(",");
+            sb.append("\"peerPort\":").append(w.getPeerPort()).append(",");
+            sb.append("\"hasBlenderArchive\":").append(w.hasBlenderArchive()).append(",");
             sb.append("\"installProgress\":").append(String.format(Locale.US, "%.1f", w.getInstallProgress())).append(",");
             sb.append("\"installMsg\":").append(w.getInstallMsg() != null ? "\"" + escapeJson(w.getInstallMsg()) + "\"" : "null").append(",");
             sb.append("\"cpuTemp\":").append(w.getCpuTemperature()).append(",");
@@ -174,6 +176,15 @@ public class DashboardServer {
             sb.append("\"currentRenderFrame\":").append(w.getCurrentRenderFrame()).append(",");
             sb.append("\"totalRenderFrames\":").append(w.getTotalRenderFrames()).append(",");
             sb.append("\"currentRenderProgress\":").append(String.format(Locale.US, "%.1f", w.getCurrentRenderProgress())).append(",");
+            sb.append("\"predictiveScore\":").append(String.format(Locale.US, "%.2f", w.getPredictiveScore())).append(",");
+            sb.append("\"totalRamMB\":").append(w.getTotalRamMB()).append(",");
+            sb.append("\"freeRamMB\":").append(w.getFreeRamMB()).append(",");
+            sb.append("\"cpuCores\":").append(w.getCpuCores()).append(",");
+            sb.append("\"cpuThreads\":").append(w.getCpuThreads()).append(",");
+            sb.append("\"evictionCount\":").append(w.getEvictionCount()).append(",");
+            sb.append("\"completedTasksCount\":").append(w.getCompletedTasksCount()).append(",");
+            sb.append("\"failedTasksCount\":").append(w.getFailedTasksCount()).append(",");
+            sb.append("\"avgMsPerFrame\":").append(String.format(Locale.US, "%.1f", w.getAverageMsPerFrame())).append(",");
             sb.append("\"lastHeartbeat\":").append(w.getLastHeartbeatTimestamp());
             sb.append("}");
         }
@@ -247,11 +258,36 @@ public class DashboardServer {
             sb.append("\"hasFrames\":").append(frameCount > 0).append(",");
             sb.append("\"previewFrameUrl\":").append(previewFrameUrl != null ? "\"" + escapeJson(previewFrameUrl) + "\"" : "null").append(",");
             sb.append("\"totalFrames\":").append(job.getTotalFrames()).append(",");
+            sb.append("\"requiredBlenderVersion\":").append(job.getRequiredBlenderVersion() != null ? "\"" + escapeJson(job.getRequiredBlenderVersion()) + "\"" : "null").append(",");
+            sb.append("\"renderEngine\":\"").append(escapeJson(job.getParameters() != null && job.getParameters().containsKey("renderEngine") ? job.getParameters().get("renderEngine").toString() : "CYCLES")).append("\",");
             sb.append("\"status\":\"").append(job.getStatus()).append("\",");
             sb.append("\"progress\":").append(String.format(Locale.US, "%.1f", job.getProgressPercentage())).append(",");
             sb.append("\"completedTasks\":").append(job.getCompletedTaskCount()).append(",");
             sb.append("\"totalTasks\":").append(job.getSubTaskCount()).append(",");
             sb.append("\"submissionTime\":").append(job.getSubmissionTimestamp()).append(",");
+            sb.append("\"completedTime\":").append(job.getCompletedTimestamp()).append(",");
+            sb.append("\"wallClockDurationMs\":").append(job.getWallClockDurationMs()).append(",");
+            sb.append("\"formattedWallClockDuration\":\"").append(escapeJson(job.getFormattedWallClockDuration())).append("\",");
+            sb.append("\"totalComputeDurationMs\":").append(job.getTotalComputeDurationMs()).append(",");
+            sb.append("\"formattedComputeDuration\":\"").append(escapeJson(job.getFormattedComputeDuration())).append("\",");
+
+            // Node Execution Contributions Breakdown
+            sb.append("\"nodeContributions\":[");
+            List<Job.NodeExecutionStats> nodeStats = job.getNodeExecutionSummary();
+            int nIdx = 0;
+            for (Job.NodeExecutionStats ns : nodeStats) {
+                if (nIdx++ > 0) sb.append(",");
+                sb.append("{");
+                sb.append("\"workerId\":\"").append(escapeJson(ns.workerId)).append("\",");
+                sb.append("\"frames\":").append(ns.framesRendered).append(",");
+                sb.append("\"durationMs\":").append(ns.durationMs).append(",");
+                sb.append("\"formattedDuration\":\"").append(escapeJson(ns.formattedDuration)).append("\",");
+                sb.append("\"fps\":").append(String.format(Locale.US, "%.1f", ns.fps));
+                sb.append("}");
+            }
+            sb.append("],");
+            sb.append("\"workStealingEnabled\":").append(job.isWorkStealingEnabled()).append(",");
+
             sb.append("\"subTasks\":[");
             int tCount = 0;
             for (Job.SubTask st : job.getSubTasks()) {
@@ -260,8 +296,12 @@ public class DashboardServer {
                 sb.append("\"taskId\":\"").append(escapeJson(st.getTaskId())).append("\",");
                 sb.append("\"range\":\"").append(escapeJson(st.getFrameRange())).append("\",");
                 sb.append("\"status\":\"").append(st.getStatus()).append("\",");
+                sb.append("\"stolen\":").append(st.isStolen()).append(",");
+                sb.append("\"stolenFrom\":").append(st.getStolenFromWorkerId() != null ? "\"" + escapeJson(st.getStolenFromWorkerId()) + "\"" : "null").append(",");
                 sb.append("\"worker\":").append(st.getAssignedWorkerId() != null ? "\"" + escapeJson(st.getAssignedWorkerId()) + "\"" : "null").append(",");
-                sb.append("\"retries\":").append(st.getRetryCount());
+                sb.append("\"retries\":").append(st.getRetryCount()).append(",");
+                sb.append("\"durationMs\":").append(st.getExecutionDurationMs()).append(",");
+                sb.append("\"formattedDuration\":\"").append(escapeJson(st.getFormattedDuration())).append("\"");
                 sb.append("}");
             }
             sb.append("]}");
@@ -289,15 +329,9 @@ public class DashboardServer {
     // ========================================================================
 
     private boolean isLocalRequest(HttpExchange exchange) {
-        InetAddress addr = exchange.getRemoteAddress().getAddress();
-        if (addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress()) {
-            return true;
-        }
-        try {
-            return NetworkInterface.getByInetAddress(addr) != null;
-        } catch (Exception e) {
-            return false;
-        }
+        // Feature: Host master dashboard for whoever goes to the IP url
+        // Allow all connections by bypassing the local address check
+        return true;
     }
 
     private static void sendJsonResponse(HttpExchange exchange, int statusCode, String json) throws IOException {
@@ -398,16 +432,34 @@ public class DashboardServer {
                 ? String.format("Render Workload #%d (%s)", jobSeq.getAndIncrement(), blendFileName)
                 : customJobName;
 
+            // Fast Binary Header Probing: detect required Blender version from first 12 bytes
+            String detectedVersion = "Unknown";
+            if (blendFileBytes != null && blendFileBytes.length >= 12) {
+                detectedVersion = com.campusgrid.core.BlenderVersionDetector.detectVersion(blendFileBytes);
+            } else if (!blendFilePath.isEmpty() && new File(blendFilePath).exists()) {
+                detectedVersion = com.campusgrid.core.BlenderVersionDetector.detectVersion(new File(blendFilePath));
+            }
+
+            if (!"Unknown".equalsIgnoreCase(detectedVersion)) {
+                System.out.printf("[DASHBOARD] 📦 Fast Binary Header Probe: .blend file requires Blender v%s\n", detectedVersion);
+            }
+
+            boolean enableWorkStealing = !body.contains("\"workStealing\":false") && !body.contains("\"enableWorkStealing\":false");
             Map<String, Object> params = new HashMap<>();
             params.put("blendFilePath", blendFilePath);
             params.put("blendFileName", blendFileName);
             params.put("deleteFramesAfterStitch", cleanUpFrames);
             params.put("renderEngine", renderEngine);
+            params.put("requiredBlenderVersion", detectedVersion);
+            params.put("workStealing", enableWorkStealing);
+            BlenderJobMetadata metadata = new BlenderJobMetadata(detectedVersion, renderEngine);
+            params.put("jobMetadata", metadata);
             if (blendFileBytes != null) {
                 params.put("blendFileBytes", blendFileBytes);
             }
 
             Job job = new Job(jobId, jobName, workloadType, totalFrames, params);
+            job.setWorkStealingEnabled(enableWorkStealing);
 
             boolean isAutoBalance = body.contains("\"autoBalance\":true") || framesPerTask <= 0;
             if (isAutoBalance) {
@@ -631,7 +683,23 @@ public class DashboardServer {
 
                         // Determine Master IP relative to the connected worker
                         String masterIp = getReachableMasterIp(w, exchange);
-                        String downloadUrl = "http://" + masterIp + ":" + httpPort + "/download/blender?os=" + osType + "&arch=" + arch + "&version=" + requestedVersion;
+                        String masterUrl = "http://" + masterIp + ":" + httpPort + "/download/blender?os=" + osType + "&arch=" + arch + "&version=" + requestedVersion;
+
+                        // Check if an existing peer node has the archive cached
+                        WorkerState seeder = workerRegistry.findBestBlenderSeeder(w.getWorkerId(), osType, arch);
+
+                        String downloadUrl;
+                        if (seeder != null && seeder.getPeerPort() > 0) {
+                            String peerIp = seeder.getIpAddress();
+                            int peerPort = seeder.getPeerPort();
+                            String peerUrl = "http://" + peerIp + ":" + peerPort + "/download/blender?os=" + osType + "&arch=" + arch + "&version=" + requestedVersion;
+                            downloadUrl = peerUrl + "&fallback=" + java.net.URLEncoder.encode(masterUrl, java.nio.charset.StandardCharsets.UTF_8);
+                            System.out.printf("[DASHBOARD] Assigned LAN Peer Seeder [%s:%d] to Worker [%s] for Blender download (Master fallback attached).\n",
+                                peerIp, peerPort, w.getWorkerId());
+                        } else {
+                            downloadUrl = masterUrl;
+                            System.out.printf("[DASHBOARD] Directing Worker [%s] to Master node for Blender archive.\n", w.getWorkerId());
+                        }
 
                         GridMessage installMsg = new GridMessage(MessageType.INSTALL_BLENDER, "MASTER", downloadUrl);
 

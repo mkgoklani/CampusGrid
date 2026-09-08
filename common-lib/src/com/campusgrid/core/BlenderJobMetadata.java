@@ -20,8 +20,22 @@ public class BlenderJobMetadata implements Serializable {
         this.outputFormat = outputFormat;
     }
 
+    public BlenderJobMetadata(String requiredBlenderVersion, String renderEngine) {
+        this(requiredBlenderVersion, renderEngine, "1920x1080", "PNG");
+    }
+
+    public BlenderJobMetadata(String requiredBlenderVersion) {
+        this(requiredBlenderVersion, "CYCLES", "1920x1080", "PNG");
+    }
+
     public String getRequiredBlenderVersion() { return requiredBlenderVersion; }
     public String getRenderEngine() { return renderEngine; }
     public String getResolution() { return resolution; }
     public String getOutputFormat() { return outputFormat; }
+
+    @Override
+    public String toString() {
+        return String.format("BlenderJobMetadata[RequiredVersion=%s, Engine=%s, Res=%s, Format=%s]",
+            requiredBlenderVersion, renderEngine, resolution, outputFormat);
+    }
 }

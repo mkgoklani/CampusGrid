@@ -101,6 +101,10 @@ public class HeartbeatService implements Runnable {
             int tempCelsius = LinuxTelemetry.getCpuTemperatureCelsius();
             double cpuLoad = LinuxTelemetry.getCpuLoadPercent();
             double ramUsage = LinuxTelemetry.getRamUsagePercent();
+            long totalRamMB = com.campusgrid.agent.os.HardwareCollector.getTotalSystemRamMB();
+            long freeRamMB = com.campusgrid.agent.os.HardwareCollector.getFreeSystemRamMB();
+            int cpuCores = com.campusgrid.agent.os.HardwareCollector.getCpuPhysicalCores();
+            int cpuThreads = com.campusgrid.agent.os.HardwareCollector.getCpuLogicalThreads();
             String osName = System.getProperty("os.name");
             String cpuModel = com.campusgrid.agent.os.HardwareCollector.getCpuModelName();
             String cpuArch = com.campusgrid.agent.os.HardwareCollector.getCpuArchitecture();
@@ -114,19 +118,22 @@ public class HeartbeatService implements Runnable {
             double installProgress = com.campusgrid.agent.blender.BlenderInstaller.currentInstallProgress;
             String progressSuffix = installProgress >= 0 ? String.format(" | PROGRESS: %.1f%%", installProgress) : "";
 
+            int peerPort = com.campusgrid.agent.network.AgentPeerServer.getPort();
+            boolean hasArchive = com.campusgrid.agent.network.AgentPeerServer.hasCachedArchive();
+
             // Send authentic telemetry heartbeat to Master node
             try {
                 connection.sendObject(String.format(
-                    "HEARTBEAT | AGENT_VERSION: %s | AGENT_BUILD: %d | TEMP: %d°C | CPU: %.1f%% | RAM: %.1f%% | OS: %s | CPU_MODEL: %s | ARCH: %s | GPU: %s | GPUTYPE: %s | GPU_AVAIL: %b | USEGPU: %b | BLENDER: %s%s",
-                    agentVer, agentBuild, tempCelsius, cpuLoad, ramUsage, osName, cpuModel, cpuArch, gpuModel, gpuCompute, gpuAvail, useGpu, blenderVer, progressSuffix));
+                    "HEARTBEAT | AGENT_VERSION: %s | AGENT_BUILD: %d | TEMP: %d°C | CPU: %.1f%% | RAM: %.1f%% | RAM_TOTAL_MB: %d | RAM_FREE_MB: %d | CPU_CORES: %d | CPU_THREADS: %d | OS: %s | CPU_MODEL: %s | ARCH: %s | GPU: %s | GPUTYPE: %s | GPU_AVAIL: %b | USEGPU: %b | BLENDER: %s | PEER_PORT: %d | HAS_ARCHIVE: %b%s",
+                    agentVer, agentBuild, tempCelsius, cpuLoad, ramUsage, totalRamMB, freeRamMB, cpuCores, cpuThreads, osName, cpuModel, cpuArch, gpuModel, gpuCompute, gpuAvail, useGpu, blenderVer, peerPort, hasArchive, progressSuffix));
             } catch (IOException e) {
                 System.out.println("[HEARTBEAT] Connection lost: " + e.getMessage());
                 connection.disconnect();
                 break;
             }
 
-            System.out.printf("[HEARTBEAT] Sent (Agent: v%s-b%d, Temp: %d°C, CPU: %.1f%%, RAM: %.1f%%, OS: %s, Arch: %s, CPU_Model: %s, GPU: %s [%s, Active: %b], Blender: %s)\n",
-                agentVer, agentBuild, tempCelsius, cpuLoad, ramUsage, osName, cpuArch, cpuModel, gpuModel, gpuCompute, useGpu, blenderVer);
+            System.out.printf("[HEARTBEAT] Sent (Agent: v%s-b%d, Temp: %d°C, CPU: %.1f%%, RAM: %.1f%% [%dMB free/%dMB], OS: %s, Arch: %s, CPU: %dC/%dT '%s', GPU: %s [%s, Active: %b], Blender: %s, PeerPort: %d, Seeder: %b)\n",
+                agentVer, agentBuild, tempCelsius, cpuLoad, ramUsage, freeRamMB, totalRamMB, osName, cpuArch, cpuCores, cpuThreads, cpuModel, gpuModel, gpuCompute, useGpu, blenderVer, peerPort, hasArchive);
 
             try {
                 Thread.sleep(HEARTBEAT_INTERVAL_MS);

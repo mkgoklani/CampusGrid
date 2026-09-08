@@ -102,6 +102,42 @@ public class WorkerRegistry {
         }
     }
 
+    /**
+     * Updates advanced telemetry including RAM capacity and CPU core/thread specifications.
+     */
+    public void updateAdvancedTelemetry(String workerId, long totalRamMB, long freeRamMB, int cpuCores, int cpuThreads) {
+        WorkerState state = registry.get(workerId);
+        if (state != null) {
+            synchronized (state) {
+                if (totalRamMB > 0) state.setTotalRamMB(totalRamMB);
+                if (freeRamMB > 0) state.setFreeRamMB(freeRamMB);
+                if (cpuCores > 0) state.setCpuCores(cpuCores);
+                if (cpuThreads > 0) state.setCpuThreads(cpuThreads);
+            }
+        }
+    }
+
+    /**
+     * Records task completion and updates node execution statistics.
+     */
+    public void recordTaskCompletion(String workerId, int frames, long durationMs, boolean success) {
+        WorkerState state = registry.get(workerId);
+        if (state != null) {
+            state.recordTaskResult(frames, durationMs, success);
+        }
+    }
+
+    /**
+     * Records student eviction on a worker workstation.
+     */
+    public void recordEviction(String workerId) {
+        WorkerState state = registry.get(workerId);
+        if (state != null) {
+            state.incrementEvictionCount();
+            state.setStatus(WorkerStatus.EVICTED);
+        }
+    }
+
     public WorkerState getWorker(String workerId) {
         return (workerId != null) ? registry.get(workerId) : null;
     }
@@ -135,6 +171,8 @@ public class WorkerRegistry {
                 state.setCurrentJobId(jobId);
                 state.setCurrentTaskId(taskId);
                 state.setAssignedFrameRange(frameRange);
+                state.setCurrentRenderFrame(0);
+                state.setCurrentRenderProgress(0.0);
             }
         }
     }
@@ -273,6 +311,52 @@ public class WorkerRegistry {
         }
 
         return new ClusterSummary(total, available, busy, offline, evicted);
+    }
+
+    /**
+     * Finds the best active peer node that possesses the Blender archive for the given OS.
+     * Excludes the target worker itself and balances requests across available seeders.
+     *
+     * @param targetWorkerId The worker requesting the archive.
+     * @param osType The requested OS (e.g. "windows", "linux", "macos").
+     * @param arch The architecture (e.g. "x64", "arm64").
+     * @return WorkerState of the selected seeder, or null if none available.
+     */
+    public WorkerState findBestBlenderSeeder(String targetWorkerId, String osType, String arch) {
+        List<WorkerState> seeders = new ArrayList<>();
+        WorkerState targetWorker = (targetWorkerId != null) ? registry.get(targetWorkerId) : null;
+        String targetIp = (targetWorker != null) ? targetWorker.getIpAddress() : null;
+        int targetPeerPort = (targetWorker != null) ? targetWorker.getPeerPort() : -1;
+
+        for (WorkerState w : registry.values()) {
+            if (w.getStatus() == WorkerStatus.OFFLINE) continue;
+            if (targetWorkerId != null && w.getWorkerId().equalsIgnoreCase(targetWorkerId)) continue;
+            if (!w.hasBlenderArchive() || w.getPeerPort() <= 0) continue;
+
+            // Avoid matching identical agent if both are on loopback
+            if (w.getIpAddress() != null && w.getIpAddress().equals(targetIp) && w.getPeerPort() == targetPeerPort) {
+                continue;
+            }
+
+            // Check OS compatibility
+            String workerOs = (w.getOsName() != null) ? w.getOsName().toLowerCase() : "";
+            if (osType != null && !osType.isEmpty()) {
+                String reqOs = osType.toLowerCase();
+                if (reqOs.contains("win") && !workerOs.contains("win")) continue;
+                if (reqOs.contains("linux") && (workerOs.contains("win") || workerOs.contains("mac"))) continue;
+                if (reqOs.contains("mac") && !workerOs.contains("mac")) continue;
+            }
+
+            seeders.add(w);
+        }
+
+        if (seeders.isEmpty()) {
+            return null;
+        }
+
+        // Random/round-robin selection to distribute download load across available seeders
+        int idx = (int) (Math.random() * seeders.size());
+        return seeders.get(idx);
     }
 
     /**

@@ -210,13 +210,16 @@ public class PayloadListener implements Runnable {
             } else if (typeVal == MessageType.INSTALL_BLENDER) {
                 String downloadUrl = (payloadVal != null) ? payloadVal.toString() : "";
                 
-                // If downloadUrl contains 0.0.0.0 or loopback while master is remote, rewrite host
+                // If downloadUrl contains 0.0.0.0 or loopback while master is remote, rewrite host (only if not an explicit peer URL)
                 if (downloadUrl != null && !downloadUrl.isEmpty() && connection.getMasterIp() != null) {
                     String masterIp = connection.getMasterIp();
                     if (!masterIp.equals("127.0.0.1") && !masterIp.equalsIgnoreCase("localhost")) {
-                        downloadUrl = downloadUrl.replace("://0.0.0.0:", "://" + masterIp + ":")
-                                                 .replace("://127.0.0.1:", "://" + masterIp + ":")
-                                                 .replace("://localhost:", "://" + masterIp + ":");
+                        if (downloadUrl.contains("://0.0.0.0:") || downloadUrl.contains("://127.0.0.1:") || downloadUrl.contains("://localhost:")) {
+                            // Only replace host if it refers to default master ports or is loopback
+                            downloadUrl = downloadUrl.replace("://0.0.0.0:", "://" + masterIp + ":")
+                                                     .replace("://127.0.0.1:", "://" + masterIp + ":")
+                                                     .replace("://localhost:", "://" + masterIp + ":");
+                        }
                     }
                 }
 
@@ -236,8 +239,10 @@ public class PayloadListener implements Runnable {
                     com.campusgrid.agent.blender.BlenderInstaller.installBlender(finalDownloadUrl, (pct, msg) -> {
                         try {
                             String ver = com.campusgrid.agent.blender.BlenderInstaller.getInstallationStatus().getVersion();
+                            int pPort = com.campusgrid.agent.network.AgentPeerServer.getPort();
+                            boolean hasArch = com.campusgrid.agent.network.AgentPeerServer.hasCachedArchive();
                             connection.sendObject(String.format(
-                                "HEARTBEAT | AGENT_VERSION: %s | AGENT_BUILD: %d | TEMP: %d°C | CPU: %.1f%% | RAM: %.1f%% | OS: %s | CPU_MODEL: %s | ARCH: %s | GPU: %s | GPUTYPE: %s | GPU_AVAIL: %b | USEGPU: %b | BLENDER: %s | INSTALL: %.1f | MSG: %s",
+                                "HEARTBEAT | AGENT_VERSION: %s | AGENT_BUILD: %d | TEMP: %d°C | CPU: %.1f%% | RAM: %.1f%% | OS: %s | CPU_MODEL: %s | ARCH: %s | GPU: %s | GPUTYPE: %s | GPU_AVAIL: %b | USEGPU: %b | BLENDER: %s | PEER_PORT: %d | HAS_ARCHIVE: %b | INSTALL: %.1f | MSG: %s",
                                 com.campusgrid.agent.Agent.CURRENT_VERSION,
                                 com.campusgrid.agent.Agent.CURRENT_BUILD,
                                 com.campusgrid.agent.os.LinuxTelemetry.getCpuTemperatureCelsius(),
@@ -251,6 +256,8 @@ public class PayloadListener implements Runnable {
                                 com.campusgrid.agent.os.HardwareCollector.isGpuAvailable(),
                                 useGpu,
                                 ver,
+                                pPort,
+                                hasArch,
                                 pct,
                                 msg
                             ));
@@ -308,6 +315,34 @@ public class PayloadListener implements Runnable {
             System.out.printf("[TASK] Received Task [%s] for Job [%s] (Frames: %d-%d, Blend: %s)\n",
                 taskId, jobId, start, end, blendPath);
 
+            // Fast Blender Version Compatibility Check against JobMetadata
+            String requiredVersion = taskAssignmentObj.getRequiredBlenderVersion();
+            if ((requiredVersion == null || requiredVersion.isEmpty() || "Unknown".equalsIgnoreCase(requiredVersion))
+                    && new java.io.File(blendPath).exists()) {
+                requiredVersion = com.campusgrid.core.BlenderVersionDetector.detectVersion(new java.io.File(blendPath));
+            }
+
+            if (requiredVersion != null && !requiredVersion.isEmpty() && !"Unknown".equalsIgnoreCase(requiredVersion)) {
+                com.campusgrid.agent.blender.BlenderInstaller.Status bStatus = 
+                    com.campusgrid.agent.blender.BlenderInstaller.getInstallationStatus();
+                System.out.printf("[TASK] Verifying Blender version compatibility (Required: v%s, Local: %s)...\n",
+                    requiredVersion, (bStatus.isInstalled() ? "v" + bStatus.getVersion() : "Not Installed"));
+
+                if (!bStatus.isInstalled()) {
+                    System.out.printf("[TASK-WARN] Local Blender not detected! Triggering automated install for v%s...\n", requiredVersion);
+                    com.campusgrid.agent.blender.BlenderInstaller.installBlender("?version=" + requiredVersion, null);
+                } else {
+                    boolean compatible = com.campusgrid.core.BlenderVersionDetector.isCompatible(bStatus.getVersion(), requiredVersion);
+                    if (compatible) {
+                        System.out.printf("[TASK] [OK] Version Check Passed: Local Blender v%s is compatible with required v%s\n",
+                            bStatus.getVersion(), requiredVersion);
+                    } else {
+                        System.out.printf("[TASK-WARN] [!] Version Notice: Local Blender is v%s while file was created with v%s.\n",
+                            bStatus.getVersion(), requiredVersion);
+                    }
+                }
+            }
+
             // Use absolute output path — required for snap-sandboxed Blender on Linux
             String absOutputDir = new java.io.File("./output/" + jobId).getCanonicalPath();
             
@@ -350,6 +385,14 @@ public class PayloadListener implements Runnable {
                 com.campusgrid.agent.blender.BlenderJobExecutor.cancelJob(currentJobId);
             }
             currentRenderThread.interrupt();
+            // Wait up to 2 s for the old thread to drain before starting the new one.
+            // This prevents two Blender processes writing to the same output directory
+            // concurrently, which corrupts frame files. (fix #7)
+            try {
+                currentRenderThread.join(2000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         currentJobId = task.getJobId();
@@ -426,8 +469,16 @@ public class PayloadListener implements Runnable {
                 // Send RenderResult
                 connection.sendObject(result);
                 System.out.println("[TASK] Render result sent to Master: " + result);
+
+                // Clean up leftover rendered frame files on the agent node after successful transfer
+                cleanUpRenderedFiles(renderedFiles, task.getOutputDir(), task.getJobId());
             } catch (IOException e) {
                 System.err.println("[TASK] Failed to send render result: " + e.getMessage());
+            } finally {
+                // If job was cancelled or failed, ensure any partial frame files are also removed
+                if (!"SUCCESS".equalsIgnoreCase(status)) {
+                    cleanUpRenderedFiles(renderedFiles, task.getOutputDir(), task.getJobId());
+                }
             }
 
             // Restore READY status after execution
@@ -507,50 +558,47 @@ public class PayloadListener implements Runnable {
     }
 
     private java.util.List<String> collectRenderedFiles(String jobId, String outputDir, java.util.List<String> executorFiles) {
-        java.util.LinkedHashSet<String> filesSet = new java.util.LinkedHashSet<>();
-        
-        // 1. Add files returned directly by Blender executor
+        // Map keyed by simple filename (e.g. "frame_0001.png") to avoid duplicates
+        // arising from relative vs. canonical path differences on Windows and Mac.
+        java.util.Map<String, String> filesByName = new java.util.LinkedHashMap<>();
+
+        // 1. Files returned directly by the Blender executor (most reliable)
         if (executorFiles != null) {
             for (String p : executorFiles) {
-                if (p != null) {
-                    java.io.File f = new java.io.File(p);
-                    if (f.exists() && f.isFile() && f.length() > 0) {
-                        filesSet.add(f.getAbsolutePath());
-                    }
+                if (p == null) continue;
+                java.io.File f = new java.io.File(p);
+                if (f.exists() && f.isFile() && f.length() > 0) {
+                    filesByName.put(f.getName(), f.getAbsolutePath());
                 }
             }
         }
 
-        // 2. Search task outputDir, ./output/<jobId>, ../output/<jobId>, ./output
+        // 2. Scan only the task-specific output directories for any frames not caught by stdout.
         java.util.List<java.io.File> searchDirs = new java.util.ArrayList<>();
         if (outputDir != null && !outputDir.trim().isEmpty()) {
             searchDirs.add(new java.io.File(outputDir.trim()));
         }
         searchDirs.add(new java.io.File("./output/" + jobId));
-        searchDirs.add(new java.io.File("../output/" + jobId));
-        searchDirs.add(new java.io.File("./output"));
 
         for (java.io.File dir : searchDirs) {
-            if (dir.exists() && dir.isDirectory()) {
-                java.io.File[] list = dir.listFiles();
-                if (list != null) {
-                    for (java.io.File f : list) {
-                        if (f.isFile() && f.length() > 0) {
-                            String name = f.getName().toLowerCase();
-                            if (name.endsWith(".png") || name.endsWith(".jpg") || name.endsWith(".jpeg")
-                                    || name.endsWith(".webp") || name.endsWith(".bmp") || name.endsWith(".exr")
-                                    || name.endsWith(".tga") || name.endsWith(".tif") || name.endsWith(".tiff")) {
-                                filesSet.add(f.getAbsolutePath());
-                            }
-                        }
-                    }
+            if (!dir.exists() || !dir.isDirectory()) continue;
+            java.io.File[] list = dir.listFiles();
+            if (list == null) continue;
+            for (java.io.File f : list) {
+                if (!f.isFile() || f.length() == 0) continue;
+                String name = f.getName().toLowerCase();
+                if (name.endsWith(".png") || name.endsWith(".jpg") || name.endsWith(".jpeg")
+                        || name.endsWith(".webp") || name.endsWith(".bmp") || name.endsWith(".exr")
+                        || name.endsWith(".tga") || name.endsWith(".tif") || name.endsWith(".tiff")
+                        || name.endsWith(".mp4") || name.endsWith(".avi") || name.endsWith(".mkv") || name.endsWith(".mov")) {
+                    filesByName.putIfAbsent(f.getName(), f.getAbsolutePath());
                 }
             }
         }
 
-        java.util.List<String> resultList = new java.util.ArrayList<>(filesSet);
-        System.out.printf("[TASK] Collected %d rendered frames for Job [%s] to upload to Master.\n",
-            resultList.size(), jobId);
+        java.util.List<String> resultList = new java.util.ArrayList<>(filesByName.values());
+        System.out.printf("[TASK] Collected %d rendered frames for Job [%s] to upload to Master.%n",
+                resultList.size(), jobId);
         return resultList;
     }
 
@@ -559,12 +607,18 @@ public class PayloadListener implements Runnable {
             return new byte[0];
         }
         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        java.util.Set<String> addedEntries = new java.util.HashSet<>();
         try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(baos)) {
             for (String filePath : filePaths) {
                 java.io.File file = new java.io.File(filePath);
                 if (file.exists() && file.isFile()) {
+                    String entryName = file.getName();
+                    // Guard against duplicate zip entry names across Windows and Unix paths
+                    if (!addedEntries.add(entryName)) {
+                        continue;
+                    }
                     try (java.io.FileInputStream fis = new java.io.FileInputStream(file)) {
-                        java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(file.getName());
+                        java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(entryName);
                         zos.putNextEntry(entry);
                         byte[] buffer = new byte[4096];
                         int length;
@@ -581,5 +635,85 @@ public class PayloadListener implements Runnable {
             System.err.println("[TASK-ERR] Failed creating zip output stream: " + e.getMessage());
         }
         return baos.toByteArray();
+    }
+
+    /**
+     * Deletes rendered image frames (.png, .jpg, .exr, etc.) on the agent machine after
+     * they have been packaged and successfully transferred to the master node.
+     * Prevents workstation disks from filling up with leftover frame files.
+     */
+    public static void cleanUpRenderedFiles(java.util.List<String> files, String outputDir, String jobId) {
+        if (jobId == null || jobId.trim().isEmpty()) return;
+        int deletedCount = 0;
+        long freedBytes = 0;
+        java.util.Set<String> deletedPaths = new java.util.HashSet<>();
+
+        // 1. Delete collected rendered files
+        if (files != null) {
+            for (String filePath : files) {
+                if (filePath == null) continue;
+                java.io.File f = new java.io.File(filePath);
+                if (isFrameFile(f)) {
+                    long len = f.length();
+                    if (f.delete()) {
+                        deletedCount++;
+                        freedBytes += len;
+                        deletedPaths.add(f.getAbsolutePath());
+                    }
+                }
+            }
+        }
+
+        // 2. Scan outputDir and ./output/<jobId> for any leftover frame images
+        java.util.List<java.io.File> dirsToCheck = new java.util.ArrayList<>();
+        if (outputDir != null && !outputDir.trim().isEmpty()) {
+            dirsToCheck.add(new java.io.File(outputDir.trim()));
+        }
+        dirsToCheck.add(new java.io.File("./output/" + jobId));
+        dirsToCheck.add(new java.io.File("output/" + jobId));
+
+        for (java.io.File dir : dirsToCheck) {
+            if (dir.exists() && dir.isDirectory()) {
+                java.io.File[] list = dir.listFiles();
+                if (list != null) {
+                    for (java.io.File f : list) {
+                        if (f.isFile() && isFrameFile(f) && !deletedPaths.contains(f.getAbsolutePath())) {
+                            long len = f.length();
+                            if (f.delete()) {
+                                deletedCount++;
+                                freedBytes += len;
+                                deletedPaths.add(f.getAbsolutePath());
+                            }
+                        }
+                    }
+                }
+                // If directory is now empty, delete the directory itself
+                java.io.File[] remaining = dir.listFiles();
+                if (remaining != null && remaining.length == 0) {
+                    dir.delete();
+                }
+            }
+        }
+
+        if (deletedCount > 0) {
+            System.out.printf("[CLEANUP] ✓ Removed %d leftover rendered frame file(s) (%.2f MB freed) on Agent node for Job [%s].\n",
+                    deletedCount, freedBytes / (1024.0 * 1024.0), jobId);
+        }
+    }
+
+    /**
+     * Determines whether a file is a temporary rendered frame image or video artifact.
+     * Safeguard: Never returns true for project files (.blend, .blend1), logs, or jar binaries.
+     */
+    public static boolean isFrameFile(java.io.File f) {
+        if (f == null || !f.isFile()) return false;
+        String name = f.getName().toLowerCase();
+        if (name.endsWith(".blend") || name.endsWith(".blend1") || name.endsWith(".jar") || name.endsWith(".log") || name.endsWith(".sh") || name.endsWith(".bat")) {
+            return false;
+        }
+        return name.endsWith(".png") || name.endsWith(".jpg") || name.endsWith(".jpeg")
+                || name.endsWith(".webp") || name.endsWith(".bmp") || name.endsWith(".exr")
+                || name.endsWith(".tga") || name.endsWith(".tif") || name.endsWith(".tiff")
+                || name.endsWith(".mp4") || name.endsWith(".avi") || name.endsWith(".mkv") || name.endsWith(".mov");
     }
 }

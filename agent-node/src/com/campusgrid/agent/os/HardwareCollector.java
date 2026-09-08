@@ -28,6 +28,8 @@ public class HardwareCollector {
     private static volatile String cachedGpuModel = null;
     private static volatile String cachedGpuComputeType = null;
     private static volatile Boolean cachedGpuAvailable = null;
+    private static volatile int cachedPhysicalCores = 0;
+    private static volatile int cachedLogicalThreads = 0;
 
     /**
      * Gets the system RAM usage in Megabytes (MB).
@@ -37,6 +39,46 @@ public class HardwareCollector {
         long freeMemory = OS_BEAN.getFreeMemorySize();
         long usedMemory = totalMemory - freeMemory;
         return Math.max(0, usedMemory / (1024 * 1024));
+    }
+
+    /**
+     * Gets total system RAM capacity in Megabytes (MB).
+     */
+    public static long getTotalSystemRamMB() {
+        try {
+            return Math.max(0, OS_BEAN.getTotalMemorySize() / (1024 * 1024));
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /**
+     * Gets free available system RAM in Megabytes (MB).
+     */
+    public static long getFreeSystemRamMB() {
+        try {
+            return Math.max(0, OS_BEAN.getFreeMemorySize() / (1024 * 1024));
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /**
+     * Gets authentic physical CPU core count.
+     */
+    public static int getCpuPhysicalCores() {
+        if (cachedPhysicalCores > 0) return cachedPhysicalCores;
+        getCpuModelName();
+        return cachedPhysicalCores > 0 ? cachedPhysicalCores : Runtime.getRuntime().availableProcessors();
+    }
+
+    /**
+     * Gets authentic logical CPU thread count.
+     */
+    public static int getCpuLogicalThreads() {
+        if (cachedLogicalThreads > 0) return cachedLogicalThreads;
+        getCpuModelName();
+        return cachedLogicalThreads > 0 ? cachedLogicalThreads : Runtime.getRuntime().availableProcessors();
     }
 
     /**
@@ -192,6 +234,8 @@ public class HardwareCollector {
             model += coreThreadInfo;
         }
 
+        cachedPhysicalCores = Math.max(1, physicalCores);
+        cachedLogicalThreads = Math.max(1, logicalThreads);
         cachedCpuModel = model;
         return cachedCpuModel;
     }
@@ -366,27 +410,47 @@ public class HardwareCollector {
 
     /**
      * Determines the optimal GPU compute backend type for Blender rendering.
-     * Returns: "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", or "NONE".
+     *
+     * <p>Priority order: OPTIX → CUDA → HIP → METAL → ONEAPI → NONE.
+     *
+     * <p>METAL is only returned on Apple Silicon (aarch64 / arm64). Blender does not
+     * ship a Metal backend for x86 macOS, so Intel Macs fall through to the GPU name
+     * heuristic just like Linux/Windows. (fix #11)
+     *
+     * @return one of "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", or "NONE".
      */
     public static String getGpuComputeType() {
         if (cachedGpuComputeType != null) return cachedGpuComputeType;
 
-        String os = System.getProperty("os.name", "").toLowerCase();
+        String os  = System.getProperty("os.name",  "").toLowerCase();
+        String arch = System.getProperty("os.arch", "").toLowerCase();
         String gpu = getGpuModelName().toLowerCase();
 
         String computeType = "NONE";
+
         if (os.contains("mac")) {
-            computeType = "METAL";
-        } else if (gpu.contains("rtx") || gpu.contains("ada") || gpu.contains("ampere") || gpu.contains("turing")) {
-            // NVIDIA RTX GPUs use hardware-accelerated ray tracing via OPTIX
+            // Metal backend is only available on Apple Silicon (M-series chips).
+            // On Intel macOS, Blender 3.x dropped OpenCL and never added Metal,
+            // so we fall through to the CPU-only path.
+            boolean isAppleSilicon = arch.contains("aarch64") || arch.contains("arm64");
+            if (isAppleSilicon) {
+                computeType = "METAL";
+            }
+            // Intel macOS: computeType remains "NONE" — Blender will use CPU-only
+        } else if (gpu.contains("rtx") || gpu.contains("ada")
+                || gpu.contains("ampere") || gpu.contains("turing")) {
+            // NVIDIA RTX series — hardware ray tracing via OptiX
             computeType = "OPTIX";
-        } else if (gpu.contains("nvidia") || gpu.contains("geforce") || gpu.contains("quadro") || gpu.contains("gtx") || gpu.contains("tesla")) {
+        } else if (gpu.contains("nvidia") || gpu.contains("geforce")
+                || gpu.contains("quadro") || gpu.contains("gtx") || gpu.contains("tesla")) {
             computeType = "CUDA";
         } else if (gpu.contains("amd") || gpu.contains("radeon") || gpu.contains("rx ")) {
             computeType = "HIP";
-        } else if (gpu.contains("intel") || gpu.contains("arc") || gpu.contains("iris") || gpu.contains("uhd")) {
+        } else if (gpu.contains("intel") || gpu.contains("arc")
+                || gpu.contains("iris") || gpu.contains("uhd")) {
             computeType = "ONEAPI";
         } else if (isGpuAvailable()) {
+            // Unknown dedicated GPU — default to CUDA as the most broadly supported backend
             computeType = "CUDA";
         }
 

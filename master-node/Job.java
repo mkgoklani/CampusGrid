@@ -27,6 +27,7 @@ public class Job implements Serializable {
     private volatile JobStatus status;
     private volatile long completedTimestamp = 0;
     private volatile String compiledVideoUrl = null;
+    private volatile boolean workStealingEnabled = true;
     private final ConcurrentHashMap<String, SubTask> subTasks = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<SubTask> pendingSubTasks = new ConcurrentLinkedQueue<>();
     private final AtomicInteger completedTaskCount = new AtomicInteger(0);
@@ -48,6 +49,10 @@ public class Job implements Serializable {
         this.status = JobStatus.QUEUED;
         this.submissionTimestamp = System.currentTimeMillis();
         this.parameters = parameters != null ? new ConcurrentHashMap<>(parameters) : new ConcurrentHashMap<>();
+        if (this.parameters.containsKey("workStealing")) {
+            Object ws = this.parameters.get("workStealing");
+            this.workStealingEnabled = (ws instanceof Boolean) ? (Boolean) ws : Boolean.parseBoolean(ws.toString());
+        }
     }
 
     /**
@@ -72,6 +77,8 @@ public class Job implements Serializable {
         String renderEngine = (parameters != null && parameters.containsKey("renderEngine"))
             ? parameters.get("renderEngine").toString() : "CYCLES";
 
+        BlenderJobMetadata jobMeta = getJobMetadata();
+
         for (int start = 1; start <= totalFrames; start += chunkSize) {
             int end = Math.min(start + chunkSize - 1, totalFrames);
             String taskId = String.format("%s_T%03d", jobId, taskSeq++);
@@ -81,6 +88,9 @@ public class Job implements Serializable {
             subTask.setTaskData(blendBytes != null ? blendBytes : blendPath);
             if (blendBytes instanceof byte[] b) {
                 subTask.setTaskPayloadBytes(b);
+            }
+            if (jobMeta != null) {
+                subTask.setMetadata(jobMeta);
             }
             subTasks.put(taskId, subTask);
             pendingSubTasks.add(subTask);
@@ -110,6 +120,8 @@ public class Job implements Serializable {
         String renderEngine = (parameters != null && parameters.containsKey("renderEngine"))
             ? parameters.get("renderEngine").toString() : "CYCLES";
 
+        BlenderJobMetadata jobMeta = getJobMetadata();
+
         int currentStart = 1;
         for (int i = 0; i < sliceSizes.size(); i++) {
             if (currentStart > totalFrames) break;
@@ -126,6 +138,9 @@ public class Job implements Serializable {
             if (blendBytes instanceof byte[] b) {
                 subTask.setTaskPayloadBytes(b);
             }
+            if (jobMeta != null) {
+                subTask.setMetadata(jobMeta);
+            }
             subTasks.put(taskId, subTask);
             pendingSubTasks.add(subTask);
             generated.add(subTask);
@@ -140,6 +155,9 @@ public class Job implements Serializable {
             subTask.setTaskData(blendBytes != null ? blendBytes : blendPath);
             if (blendBytes instanceof byte[] b) {
                 subTask.setTaskPayloadBytes(b);
+            }
+            if (jobMeta != null) {
+                subTask.setMetadata(jobMeta);
             }
             subTasks.put(taskId, subTask);
             pendingSubTasks.add(subTask);
@@ -251,6 +269,17 @@ public class Job implements Serializable {
      * @return true if all sub-tasks or all frames in this job are now complete, false otherwise.
      */
     public synchronized boolean markSubTaskCompleted(String taskId) {
+        return markSubTaskCompleted(taskId, 0);
+    }
+
+    /**
+     * Marks a sub-task completed with authentic execution duration and checks if the entire job is done.
+     *
+     * @param taskId Unique identifier of the sub-task.
+     * @param durationMs Execution duration in milliseconds.
+     * @return true if all sub-tasks or all frames in this job are now complete, false otherwise.
+     */
+    public synchronized boolean markSubTaskCompleted(String taskId, long durationMs) {
         SubTask task = subTasks.get(taskId);
         if (task != null) {
             boolean wasAlreadyCompleted = (task.getStatus() == SubTaskStatus.COMPLETED);
@@ -258,6 +287,9 @@ public class Job implements Serializable {
             task.setProgressPercentage(100.0);
             if (task.getCompletedTimestamp() <= 0) {
                 task.setCompletedTimestamp(System.currentTimeMillis());
+            }
+            if (durationMs > 0) {
+                task.setExecutionDurationMs(durationMs);
             }
             pendingSubTasks.remove(task);
 
@@ -319,6 +351,26 @@ public class Job implements Serializable {
         }
     }
 
+    public boolean isWorkStealingEnabled() {
+        if (parameters != null && parameters.containsKey("workStealing")) {
+            Object val = parameters.get("workStealing");
+            if (val instanceof Boolean) return (Boolean) val;
+            return Boolean.parseBoolean(val.toString());
+        }
+        return this.workStealingEnabled;
+    }
+
+    public void setWorkStealingEnabled(boolean enabled) {
+        this.workStealingEnabled = enabled;
+        if (this.parameters != null) {
+            this.parameters.put("workStealing", enabled);
+        }
+    }
+
+    public SubTask getSubTask(String taskId) {
+        return taskId != null ? subTasks.get(taskId) : null;
+    }
+
     public String getJobId() { return jobId; }
     public String getJobName() { return jobName; }
     public String getWorkloadType() { return workloadType; }
@@ -327,6 +379,23 @@ public class Job implements Serializable {
     public long getCompletedTimestamp() { return completedTimestamp; }
     public void setCompletedTimestamp(long completedTimestamp) { this.completedTimestamp = completedTimestamp; }
     public Map<String, Object> getParameters() { return parameters; }
+
+    public BlenderJobMetadata getJobMetadata() {
+        if (parameters != null && parameters.containsKey("jobMetadata") && parameters.get("jobMetadata") instanceof BlenderJobMetadata m) {
+            return m;
+        }
+        if (parameters != null && parameters.containsKey("requiredBlenderVersion")) {
+            String engine = parameters.containsKey("renderEngine") ? parameters.get("renderEngine").toString() : "CYCLES";
+            return new BlenderJobMetadata(parameters.get("requiredBlenderVersion").toString(), engine);
+        }
+        return null;
+    }
+
+    public String getRequiredBlenderVersion() {
+        BlenderJobMetadata m = getJobMetadata();
+        return m != null ? m.getRequiredBlenderVersion() : null;
+    }
+
     public JobStatus getStatus() { return status; }
     public void setStatus(JobStatus status) { this.status = status; }
 
@@ -347,10 +416,118 @@ public class Job implements Serializable {
         return completedTaskCount.get();
     }
 
+    public long getWallClockDurationMs() {
+        long finish = (completedTimestamp > 0) ? completedTimestamp : System.currentTimeMillis();
+        long start = (submissionTimestamp > 0) ? submissionTimestamp : finish;
+        return Math.max(0, finish - start);
+    }
+
+    public String getFormattedWallClockDuration() {
+        return formatDuration(getWallClockDurationMs());
+    }
+
+    public long getTotalComputeDurationMs() {
+        long sum = 0;
+        for (SubTask st : subTasks.values()) {
+            sum += st.getExecutionDurationMs();
+        }
+        return (sum > 0) ? sum : getWallClockDurationMs();
+    }
+
+    public String getFormattedComputeDuration() {
+        return formatDuration(getTotalComputeDurationMs());
+    }
+
+    public static class NodeExecutionStats implements Serializable {
+        private static final long serialVersionUID = 1L;
+        public String workerId;
+        public int framesRendered;
+        public long durationMs;
+        public double fps;
+        public String formattedDuration;
+    }
+
+    public List<NodeExecutionStats> getNodeExecutionSummary() {
+        Map<String, NodeExecutionStats> map = new LinkedHashMap<>();
+        Map<String, Set<Integer>> workerFrames = new HashMap<>();
+        long wallClock = getWallClockDurationMs();
+        
+        // Track unique frame ownership per completed subtask so duplicates are never counted
+        Set<Integer> claimedFrames = new HashSet<>();
+        
+        // Prioritize completed tasks that are stolen (or newest) so if an overlap occurred,
+        // the completing worker claims it once
+        List<SubTask> taskList = new ArrayList<>(subTasks.values());
+        taskList.sort((t1, t2) -> {
+            int c1 = (t1.getStatus() == SubTaskStatus.COMPLETED) ? 1 : 0;
+            int c2 = (t2.getStatus() == SubTaskStatus.COMPLETED) ? 1 : 0;
+            if (c1 != c2) return Integer.compare(c2, c1);
+            int s1 = t1.isStolen() ? 1 : 0;
+            int s2 = t2.isStolen() ? 1 : 0;
+            return Integer.compare(s2, s1);
+        });
+
+        for (SubTask st : taskList) {
+            String wId = st.getAssignedWorkerId();
+            if (wId == null || wId.isEmpty()) continue;
+            NodeExecutionStats stats = map.computeIfAbsent(wId, k -> {
+                NodeExecutionStats s = new NodeExecutionStats();
+                s.workerId = k;
+                s.framesRendered = 0;
+                s.durationMs = 0;
+                return s;
+            });
+            Set<Integer> frames = workerFrames.computeIfAbsent(wId, k -> new HashSet<>());
+
+            if (st.getStatus() == SubTaskStatus.COMPLETED) {
+                int start = Math.max(1, st.getStartFrame());
+                int end = Math.min(totalFrames > 0 ? totalFrames : Integer.MAX_VALUE, st.getEndFrame());
+                for (int f = start; f <= end; f++) {
+                    if (!claimedFrames.contains(f)) {
+                        claimedFrames.add(f);
+                        frames.add(f);
+                    }
+                }
+            }
+            long dur = st.getExecutionDurationMs();
+            if (dur > 0) {
+                stats.durationMs += dur;
+            }
+        }
+
+        // Assign distinct claimed frame counts
+        for (Map.Entry<String, NodeExecutionStats> entry : map.entrySet()) {
+            String wId = entry.getKey();
+            NodeExecutionStats stats = entry.getValue();
+            Set<Integer> frames = workerFrames.get(wId);
+            stats.framesRendered = (frames != null) ? frames.size() : 0;
+            if (stats.durationMs <= 0 && wallClock > 0 && totalFrames > 0 && stats.framesRendered > 0) {
+                stats.durationMs = (long) ((double) wallClock * (stats.framesRendered / (double) totalFrames));
+            }
+            if (stats.durationMs > 0) {
+                stats.fps = Math.round(((double) stats.framesRendered / ((double) stats.durationMs / 1000.0)) * 10.0) / 10.0;
+                stats.formattedDuration = formatDuration(stats.durationMs);
+            } else {
+                stats.fps = 0.0;
+                stats.formattedDuration = "0.0s";
+            }
+        }
+        return new ArrayList<>(map.values());
+    }
+
+    public static String formatDuration(long ms) {
+        if (ms < 1000) return ms + "ms";
+        double sec = ms / 1000.0;
+        if (sec < 60.0) return String.format(Locale.US, "%.2fs", sec);
+        long min = (long) (sec / 60);
+        double remSec = sec % 60;
+        return String.format(Locale.US, "%dm %.1fs", min, remSec);
+    }
+
     @Override
     public String toString() {
-        return String.format("Job[ID=%s, Name='%s', Type=%s, Frames=%d, Progress=%.1f%%, Status=%s]",
-            jobId, jobName, workloadType, totalFrames, getProgressPercentage(), status);
+        return String.format("Job[ID=%s, Name='%s', Type=%s, Frames=%d, Progress=%.1f%%, Status=%s, WallTime=%s]",
+            jobId, jobName, workloadType, totalFrames, getProgressPercentage(), status, getFormattedWallClockDuration());
     }
 
     // ========================================================================
@@ -370,8 +547,8 @@ public class Job implements Serializable {
         private final String taskId;
         private final String jobId;
         private final int startFrame;
-        private final int endFrame;
-        private final String frameRange;
+        private volatile int endFrame;
+        private volatile String frameRange;
         private final String workloadType;
         private final String renderEngine;
 
@@ -401,7 +578,12 @@ public class Job implements Serializable {
         public String getJobId() { return jobId; }
         public int getStartFrame() { return startFrame; }
         public int getEndFrame() { return endFrame; }
+        public void setEndFrame(int endFrame) {
+            this.endFrame = endFrame;
+            this.frameRange = (this.startFrame == endFrame) ? String.valueOf(endFrame) : (this.startFrame + "-" + endFrame);
+        }
         public String getFrameRange() { return frameRange; }
+        public void setFrameRange(String frameRange) { this.frameRange = frameRange; }
         public String getWorkloadType() { return workloadType; }
         public String getRenderEngine() { return renderEngine; }
         
@@ -429,15 +611,36 @@ public class Job implements Serializable {
         public long getCompletedTimestamp() { return completedTimestamp; }
         public void setCompletedTimestamp(long completedTimestamp) { this.completedTimestamp = completedTimestamp; }
 
+        private volatile long executionDurationMs = 0;
+
         public long getExecutionDurationMs() {
+            if (executionDurationMs > 0) {
+                return executionDurationMs;
+            }
             if (completedTimestamp > dispatchedTimestamp && dispatchedTimestamp > 0) {
                 return completedTimestamp - dispatchedTimestamp;
             }
             return 0;
         }
 
+        public void setExecutionDurationMs(long durationMs) {
+            this.executionDurationMs = durationMs;
+        }
+
+        public String getFormattedDuration() {
+            return formatDuration(getExecutionDurationMs());
+        }
+
         private volatile boolean isStolen = false;
         private volatile String stolenFromWorkerId = null;
+        private volatile BlenderJobMetadata metadata;
+
+        public BlenderJobMetadata getMetadata() { return metadata; }
+        public void setMetadata(BlenderJobMetadata metadata) { this.metadata = metadata; }
+
+        public String getRequiredBlenderVersion() {
+            return metadata != null ? metadata.getRequiredBlenderVersion() : null;
+        }
 
         public boolean isStolen() { return isStolen; }
         public void setStolen(boolean stolen) { this.isStolen = stolen; }

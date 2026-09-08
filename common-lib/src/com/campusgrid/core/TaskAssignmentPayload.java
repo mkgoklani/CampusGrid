@@ -18,14 +18,20 @@ public class TaskAssignmentPayload implements Serializable {
     private final Object taskData;
     private final String assignedFrameRange;
     private final String renderEngine;
+    private final BlenderJobMetadata metadata;
 
-    public TaskAssignmentPayload(String jobId, String taskId, String workloadType, Object taskData, String assignedFrameRange, String renderEngine) {
+    public TaskAssignmentPayload(String jobId, String taskId, String workloadType, Object taskData, String assignedFrameRange, String renderEngine, BlenderJobMetadata metadata) {
         this.jobId = jobId;
         this.taskId = taskId;
         this.workloadType = workloadType;
         this.taskData = taskData;
         this.assignedFrameRange = assignedFrameRange;
         this.renderEngine = renderEngine;
+        this.metadata = metadata;
+    }
+
+    public TaskAssignmentPayload(String jobId, String taskId, String workloadType, Object taskData, String assignedFrameRange, String renderEngine) {
+        this(jobId, taskId, workloadType, taskData, assignedFrameRange, renderEngine, null);
     }
 
     public String getJobId() {
@@ -50,6 +56,14 @@ public class TaskAssignmentPayload implements Serializable {
 
     public String getRenderEngine() {
         return renderEngine;
+    }
+
+    public BlenderJobMetadata getMetadata() {
+        return metadata;
+    }
+
+    public String getRequiredBlenderVersion() {
+        return metadata != null ? metadata.getRequiredBlenderVersion() : null;
     }
 
     @Override

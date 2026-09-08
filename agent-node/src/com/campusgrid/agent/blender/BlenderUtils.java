@@ -69,20 +69,6 @@ public class BlenderUtils {
                 }
             }
 
-            // 2. Try 'where' command on Windows for blender.exe and blender
-            String pathFromWhere = executeCommandSilently("where", "blender.exe");
-            if (pathFromWhere == null || pathFromWhere.isEmpty()) {
-                pathFromWhere = executeCommandSilently("where", "blender");
-            }
-            if (pathFromWhere != null && !pathFromWhere.isEmpty()) {
-                for (String p : pathFromWhere.split("\r?\n")) {
-                    File f = new File(p.trim());
-                    if (f.exists() && f.isFile()) {
-                        return f.getAbsolutePath();
-                    }
-                }
-            }
-            
             String userHome = System.getProperty("user.home", "C:\\Users\\Default");
             String localAppData = System.getenv("LOCALAPPDATA");
             String programFiles = System.getenv("ProgramFiles");
@@ -90,7 +76,7 @@ public class BlenderUtils {
             String programFilesX86 = System.getenv("ProgramFiles(x86)");
             if (programFilesX86 == null) programFilesX86 = "C:\\Program Files (x86)";
 
-            // 2. Direct paths
+            // 2. Direct paths (checks newest versions first)
             String[] commonWinPaths = {
                 workDir + "\\blender_bin\\blender.exe",
                 workDir + "\\..\\blender_bin\\blender.exe",
@@ -132,6 +118,20 @@ public class BlenderUtils {
                 File f = new File(p);
                 if (f.exists() && f.isFile()) {
                     return f.getAbsolutePath();
+                }
+            }
+
+            // 3. Try 'where' command on Windows for blender.exe and blender (Fallback if not found in known paths)
+            String pathFromWhere = executeCommandSilently("where", "blender.exe");
+            if (pathFromWhere == null || pathFromWhere.isEmpty()) {
+                pathFromWhere = executeCommandSilently("where", "blender");
+            }
+            if (pathFromWhere != null && !pathFromWhere.isEmpty()) {
+                for (String p : pathFromWhere.split("\r?\n")) {
+                    File f = new File(p.trim());
+                    if (f.exists() && f.isFile()) {
+                        return f.getAbsolutePath();
+                    }
                 }
             }
             

@@ -87,6 +87,16 @@ public class BasicScheduler implements Runnable {
         return running;
     }
 
+    /**
+     * Reactively triggers an immediate scheduling cycle across available workers
+     * without waiting for the periodic polling sleep interval.
+     */
+    public void triggerSchedule() {
+        if (running) {
+            dispatchExecutor.submit(this::schedulePendingTasks);
+        }
+    }
+
     @Override
     public void run() {
         while (running && !Thread.currentThread().isInterrupted()) {
@@ -119,16 +129,12 @@ public class BasicScheduler implements Runnable {
             return;
         }
 
-        // Hardware-Aware Capability & Thermal Load Balancing:
-        // Prioritize highest capability GPU nodes first, factoring thermal headroom
+        // Intelligent Multi-Factor Predictive Scheduling:
+        // Prioritize highest capability, thermally safe, reliable nodes first
         availableWorkers.sort((w1, w2) -> {
-            double comp1 = ComputeCapabilityEngine.calculateScore(w1);
-            double comp2 = ComputeCapabilityEngine.calculateScore(w2);
-            double tempFactor1 = 1.0 - Math.min(1.0, (double) w1.getCpuTemperature() / 90.0);
-            double tempFactor2 = 1.0 - Math.min(1.0, (double) w2.getCpuTemperature() / 90.0);
-            double p1 = (comp1 * 0.7) + (tempFactor1 * 0.3);
-            double p2 = (comp2 * 0.7) + (tempFactor2 * 0.3);
-            return Double.compare(p2, p1); // Highest capability node dispatched first
+            double score1 = IntelligentSchedulerEngine.calculateScore(w1);
+            double score2 = IntelligentSchedulerEngine.calculateScore(w2);
+            return Double.compare(score2, score1); // Highest capability node dispatched first
         });
 
         for (WorkerState worker : availableWorkers) {
@@ -140,13 +146,16 @@ public class BasicScheduler implements Runnable {
             // Fetch hardware-matched pending task from active job queue
             Job.SubTask task = jobManager.getNextPendingTaskForWorker(worker);
             if (task == null) {
-                // Adaptive Dynamic Work Stealing: Steal from active stragglers
-                task = stealWorkForIdleWorker(worker);
+                // If there are no regular pending tasks in queue, check if dynamic work redistribution is enabled
+                Job activeJob = jobManager.getCurrentActiveJob();
+                if (activeJob != null && activeJob.getStatus() == JobStatus.RUNNING && activeJob.isWorkStealingEnabled()) {
+                    task = stealWorkForIdleWorker(worker);
+                }
             }
 
             if (task == null) {
-                // No more tasks or stealable work in this cycle
-                break;
+                // No pending tasks and no stealable workloads in this cycle for this worker
+                continue;
             }
 
             // Atomically mark worker BUSY and bind task details in registry before launching async dispatch
@@ -167,9 +176,11 @@ public class BasicScheduler implements Runnable {
     }
 
     /**
-     * Adaptive Dynamic Work Stealing:
-     * When an idle worker has no tasks left, it identifies active workers with remaining
+     * Dynamic Work Redistribution (Straggler Mitigation):
+     * When an idle worker has no tasks left, it identifies lagging active workers with remaining
      * frame ranges and splits the unfinished upper half to assign to this idle worker.
+     * Truncates the victim's task boundary and alerts the victim worker so duplicate frames
+     * are never executed.
      */
     private Job.SubTask stealWorkForIdleWorker(WorkerState idleWorker) {
         Job activeJob = jobManager.getCurrentActiveJob();
@@ -177,9 +188,15 @@ public class BasicScheduler implements Runnable {
             return null;
         }
 
-        double idleScore = ComputeCapabilityEngine.calculateScore(idleWorker);
+        double idleScore = IntelligentSchedulerEngine.calculateScore(idleWorker);
 
         synchronized (activeJob) {
+            Job.SubTask bestTaskToSteal = null;
+            WorkerState bestBusyWorker = null;
+            int maxRemainingFrames = 0;
+            int bestEffectiveEnd = 0;
+            int bestUnrenderedStart = 0;
+
             for (Job.SubTask runningTask : activeJob.getSubTasks()) {
                 if (runningTask.getStatus() == Job.SubTaskStatus.DISPATCHED 
                     && runningTask.getAssignedWorkerId() != null 
@@ -197,40 +214,102 @@ public class BasicScheduler implements Runnable {
                         }
                     }
 
-                    int currentRenderedFrame = (busyWorker != null) ? busyWorker.getCurrentRenderFrame() : runningTask.getStartFrame();
-                    int unrenderedStart = Math.max(runningTask.getStartFrame(), currentRenderedFrame);
+                    int currentRenderedFrame = (busyWorker != null) ? busyWorker.getCurrentRenderFrame() : 0;
+                    // If busy worker has completed/reported frame N (within range), the next unrendered frame is N + 1
+                    int unrenderedStart = (currentRenderedFrame >= runningTask.getStartFrame() && currentRenderedFrame <= effectiveEndFrame)
+                        ? (currentRenderedFrame + 1)
+                        : runningTask.getStartFrame();
                     int remainingFrames = effectiveEndFrame - unrenderedStart + 1;
 
-                    // Adaptive threshold: faster idle nodes can steal smaller chunks
-                    double busyScore = (busyWorker != null) ? ComputeCapabilityEngine.calculateScore(busyWorker) : 1.0;
-                    int minStealable = (idleScore > busyScore * 1.5) ? 2 : 4;
+                    // Allow straggler stealing: if >= 2 frames remain, or if 1 frame remains and idle worker is faster
+                    double busyScore = (busyWorker != null) ? IntelligentSchedulerEngine.calculateScore(busyWorker) : 1.0;
+                    boolean canSteal = (remainingFrames >= 2 && effectiveEndFrame >= unrenderedStart)
+                        || (remainingFrames == 1 && effectiveEndFrame >= unrenderedStart && idleScore > busyScore);
 
-                    if (remainingFrames >= minStealable && effectiveEndFrame >= unrenderedStart) {
-                        double stealRatio = idleScore / (idleScore + busyScore);
-                        int splitCount = Math.max(1, (int)(remainingFrames * stealRatio));
-                        int splitStart = effectiveEndFrame - splitCount + 1;
-                        int splitEnd = effectiveEndFrame;
-
-                        if (splitStart > splitEnd || splitStart < unrenderedStart) {
-                            continue;
+                    if (canSteal) {
+                        if (remainingFrames > maxRemainingFrames) {
+                            maxRemainingFrames = remainingFrames;
+                            bestTaskToSteal = runningTask;
+                            bestBusyWorker = busyWorker;
+                            bestEffectiveEnd = effectiveEndFrame;
+                            bestUnrenderedStart = unrenderedStart;
                         }
-
-                        String stolenTaskId = String.format("%s_ST%03d", activeJob.getJobId(), activeJob.getSubTaskCount() + 1);
-                        String stolenRange = (splitStart == splitEnd) ? String.valueOf(splitStart) : (splitStart + "-" + splitEnd);
-
-                        Job.SubTask stolenTask = new Job.SubTask(stolenTaskId, activeJob.getJobId(), splitStart, splitEnd, stolenRange, activeJob.getWorkloadType(), runningTask.getRenderEngine());
-                        stolenTask.setStolen(true);
-                        stolenTask.setStolenFromWorkerId(runningTask.getAssignedWorkerId());
-                        stolenTask.setTaskData(runningTask.getTaskData());
-                        stolenTask.setTaskPayloadBytes(runningTask.getTaskPayloadBytes());
-
-                        activeJob.addStolenSubTask(stolenTask);
-                        System.out.printf("[SCHEDULER] ⚡ Dynamic Work-Steal: Worker [%s] (score=%.1f) stole Frames %s from lagging Worker [%s] (score=%.1f, %d un-stolen remaining)!\n",
-                            idleWorker.getWorkerId(), idleScore, stolenRange, runningTask.getAssignedWorkerId(), busyScore, remainingFrames);
-
-                        return activeJob.pollPendingSubTask();
                     }
                 }
+            }
+
+            if (bestTaskToSteal != null) {
+                double busyScore = (bestBusyWorker != null) ? IntelligentSchedulerEngine.calculateScore(bestBusyWorker) : 1.0;
+                int splitCount;
+                if (maxRemainingFrames <= 1) {
+                    // Speculative straggler execution for final tail frame
+                    splitCount = 1;
+                } else {
+                    double stealRatio = idleScore / (idleScore + busyScore);
+                    splitCount = Math.max(1, (int) Math.round(maxRemainingFrames * stealRatio));
+                    if (splitCount >= maxRemainingFrames) {
+                        splitCount = maxRemainingFrames - 1;
+                    }
+                }
+
+                if (splitCount <= 0) {
+                    return null;
+                }
+
+                int splitStart = bestEffectiveEnd - splitCount + 1;
+                int splitEnd = bestEffectiveEnd;
+
+                if (splitStart > splitEnd || (splitStart < bestUnrenderedStart)) {
+                    return null;
+                }
+
+                // Truncate the victim's task boundary so it does NOT render the stolen frames!
+                int victimNewEnd = splitStart - 1;
+                if (victimNewEnd >= bestTaskToSteal.getStartFrame()) {
+                    bestTaskToSteal.setEndFrame(victimNewEnd);
+                    if (bestBusyWorker != null) {
+                        bestBusyWorker.setAssignedFrameRange(bestTaskToSteal.getFrameRange());
+                    }
+                }
+
+                String stolenTaskId = String.format("%s_ST%03d", activeJob.getJobId(), activeJob.getSubTaskCount() + 1);
+                String stolenRange = (splitStart == splitEnd) ? String.valueOf(splitStart) : (splitStart + "-" + splitEnd);
+
+                Job.SubTask stolenTask = new Job.SubTask(stolenTaskId, activeJob.getJobId(), splitStart, splitEnd, stolenRange, activeJob.getWorkloadType(), bestTaskToSteal.getRenderEngine());
+                stolenTask.setStolen(true);
+                stolenTask.setStolenFromWorkerId(bestTaskToSteal.getAssignedWorkerId());
+                stolenTask.setTaskData(bestTaskToSteal.getTaskData());
+                stolenTask.setTaskPayloadBytes(bestTaskToSteal.getTaskPayloadBytes());
+                stolenTask.setMetadata(bestTaskToSteal.getMetadata());
+
+                activeJob.addStolenSubTask(stolenTask);
+                // Poll from pendingSubTasks so it's ready for dispatching
+                activeJob.pollPendingSubTask();
+
+                // If the busy worker is currently rendering beyond its new truncated boundary,
+                // notify it via CANCEL_TASK so it stops and flushes finished frames immediately
+                if (bestBusyWorker != null && bestBusyWorker.getOutStream() != null) {
+                    int cur = bestBusyWorker.getCurrentRenderFrame();
+                    if (cur >= victimNewEnd && victimNewEnd >= bestTaskToSteal.getStartFrame()) {
+                        try {
+                            GridMessage cancelMsg = new GridMessage(MessageType.CANCEL_TASK, "MASTER_CONTROL_PLANE", activeJob.getJobId());
+                            synchronized (bestBusyWorker.getOutStream()) {
+                                bestBusyWorker.getOutStream().writeObject(cancelMsg);
+                                bestBusyWorker.getOutStream().flush();
+                                bestBusyWorker.getOutStream().reset();
+                            }
+                            System.out.printf("[SCHEDULER] ➔ Interrupted Worker [%s] at Frame %d to stop at truncated boundary %d!\n",
+                                bestBusyWorker.getWorkerId(), cur, victimNewEnd);
+                        } catch (Exception e) {
+                            System.err.println("[SCHEDULER-WARN] Failed notifying victim worker of truncation: " + e.getMessage());
+                        }
+                    }
+                }
+
+                System.out.printf("[SCHEDULER] ⚡ Dynamic Work Redistribution: Idle Worker [%s] (score=%.1f) stole Frames %s from Worker [%s] (score=%.1f, victim truncated to %d)!\n",
+                    idleWorker.getWorkerId(), idleScore, stolenRange, bestTaskToSteal.getAssignedWorkerId(), busyScore, victimNewEnd);
+
+                return stolenTask;
             }
         }
         return null;
@@ -267,14 +346,15 @@ public class BasicScheduler implements Runnable {
             taskData = blendHttpUrl;
         }
 
-        // Build protocol envelope
+        // Build protocol envelope with BlenderJobMetadata
         TaskAssignmentPayload payload = new TaskAssignmentPayload(
             jobId,
             taskId,
             task.getWorkloadType(),
             taskData,
             frameRange,
-            task.getRenderEngine()
+            task.getRenderEngine(),
+            task.getMetadata()
         );
 
         GridMessage message = new GridMessage(

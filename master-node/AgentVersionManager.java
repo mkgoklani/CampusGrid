@@ -259,7 +259,9 @@ public class AgentVersionManager {
 
             sb.append(":: 2. Resolve Master Node Address\r\n");
             sb.append("set \"CONFIG_FILE=%~dp0master_node.txt\"\r\n");
+            sb.append("if not exist \"%CONFIG_FILE%\" if exist \"%~dp0master_ip.txt\" set \"CONFIG_FILE=%~dp0master_ip.txt\"\r\n");
             sb.append("set \"DEFAULT_IP=100.66.175.104:8080\"\r\n\r\n");
+
             sb.append("if not \"%~1\"==\"\" (\r\n");
             sb.append("    set \"MASTER_ADDR=%~1\"\r\n");
             sb.append(") else (\r\n");
@@ -283,26 +285,38 @@ public class AgentVersionManager {
             sb.append("echo !MASTER_ADDR! | findstr /c:\":\" >nul\r\n");
             sb.append("if %errorlevel% neq 0 set \"MASTER_ADDR=!MASTER_ADDR!:8080\"\r\n\r\n");
 
-            sb.append("for /f \"tokens=1,2 delims=:\" %%A in (\"!MASTER_ADDR!\") do (\r\n");
-            sb.append("    set \"MASTER_HOST=%%A\"\r\n");
-            sb.append("    set \"MASTER_PORT=%%B\"\r\n");
-            sb.append(")\r\n\r\n");
-
             sb.append(":: 3. Prepare standalone agent.jar runtime\r\n");
             sb.append("set \"TARGET_JAR=%~dp0agent.jar\"\r\n\r\n");
             sb.append(":: Extract embedded binary payload if local agent.jar is not found\r\n");
             sb.append("if not exist \"%TARGET_JAR%\" (\r\n");
             sb.append("    echo [EXTRACT] Extracting embedded CampusGrid Agent binaries...\r\n");
-            sb.append("    powershell -NoProfile -Command \"$lines = Get-Content -LiteralPath '%~f0'; $start = $false; $b64 = ''; foreach($line in $lines){ if($line -match '^::==START_B64_PAYLOAD==$'){ $start = $true; continue }; if($start){ $b64 += $line } }; if($b64.Length -gt 0){ [IO.File]::WriteAllBytes('%TARGET_JAR%', [Convert]::FromBase64String($b64)); exit 0 } else { exit 1 }\"\r\n");
+            sb.append("    powershell -NoProfile -ExecutionPolicy Bypass -Command \"$raw = [IO.File]::ReadAllText('%~f0'); $idx = $raw.LastIndexOf('::==START_B64_PAYLOAD=='); if ($idx -ge 0) { $b64 = ($raw.Substring($idx + 23) -replace '\\s',''); [IO.File]::WriteAllBytes('%TARGET_JAR%', [Convert]::FromBase64String($b64)); }\"\r\n");
+            sb.append("    if not exist \"%TARGET_JAR%\" (\r\n");
+            sb.append("        set \"TARGET_JAR=%TEMP%\\campusgrid_agent.jar\"\r\n");
+            sb.append("        powershell -NoProfile -ExecutionPolicy Bypass -Command \"$raw = [IO.File]::ReadAllText('%~f0'); $idx = $raw.LastIndexOf('::==START_B64_PAYLOAD=='); if ($idx -ge 0) { $b64 = ($raw.Substring($idx + 23) -replace '\\s',''); [IO.File]::WriteAllBytes('%TEMP%\\campusgrid_agent.jar', [Convert]::FromBase64String($b64)); }\"\r\n");
+            sb.append("    )\r\n");
             sb.append(")\r\n\r\n");
 
-            sb.append("echo.\r\n");
+            sb.append(":RUN_LOOP\r\n");
+            sb.append("cls\r\n");
             sb.append("echo ================================================================\r\n");
-            sb.append("echo Starting CampusGrid Agent Node connecting to: !MASTER_ADDR!\r\n");
+            sb.append("echo           CAMPUSGRID DISTRIBUTED COMPUTE AGENT NODE             \r\n");
+            sb.append("echo                   Version: v").append(this.currentVersion).append(" (Build ").append(this.currentBuild).append(")\r\n");
+            sb.append("echo ================================================================\r\n");
+            sb.append("echo [CONFIG] Target Master IP : !MASTER_ADDR!\r\n");
+            sb.append("echo [CONFIG] Working Directory: %CD%\r\n");
             sb.append("echo ================================================================\r\n");
             sb.append("echo.\r\n\r\n");
 
-            sb.append("\"!JAVA_CMD!\" -jar \"%TARGET_JAR%\" !MASTER_ADDR!\r\n\r\n");
+            sb.append("\"!JAVA_CMD!\" -Xmx1024m -jar \"%TARGET_JAR%\" !MASTER_ADDR!\r\n\r\n");
+            sb.append("set EXIT_CODE=%ERRORLEVEL%\r\n");
+            sb.append("if %EXIT_CODE% NEQ 0 (\r\n");
+            sb.append("    echo.\r\n");
+            sb.append("    echo [WARNING] Agent process stopped with exit code: %EXIT_CODE%\r\n");
+            sb.append("    echo [RECONNECT] Re-initiating connection loop in 5 seconds... (Press Ctrl+C to cancel)\r\n");
+            sb.append("    timeout /t 5 >nul\r\n");
+            sb.append("    goto RUN_LOOP\r\n");
+            sb.append(")\r\n\r\n");
             sb.append("echo.\r\n");
             sb.append("echo [AGENT] Process exited.\r\n");
             sb.append("pause\r\n");

@@ -18,6 +18,7 @@ public class JobManager {
     private final ConcurrentHashMap<String, Job> jobRegistry = new ConcurrentHashMap<>();
     private volatile Job currentActiveJob = null;
     private volatile BenchmarkManager benchmarkManager = null;
+    private volatile BasicScheduler scheduler = null;
 
     public void setBenchmarkManager(BenchmarkManager benchmarkManager) {
         this.benchmarkManager = benchmarkManager;
@@ -25,6 +26,14 @@ public class JobManager {
 
     public BenchmarkManager getBenchmarkManager() {
         return benchmarkManager;
+    }
+
+    public void setScheduler(BasicScheduler scheduler) {
+        this.scheduler = scheduler;
+    }
+
+    public BasicScheduler getScheduler() {
+        return scheduler;
     }
 
     /**
@@ -54,10 +63,14 @@ public class JobManager {
         jobRegistry.put(job.getJobId(), job);
         pendingJobQueue.add(job);
         System.out.println("[JOB-MANAGER] Enqueued job [" + job.getJobId() + "] with " + job.getSubTaskCount() + " sub-tasks.");
+        if (scheduler != null) {
+            scheduler.triggerSchedule();
+        }
     }
 
     /**
      * Submits a new job partitioned adaptively by worker compute capabilities.
+     * Slices into micro-chunks so faster nodes pull work continuously without waiting on stragglers.
      *
      * @param job The Job instance to submit.
      * @param activeWorkers The currently available worker nodes.
@@ -66,10 +79,19 @@ public class JobManager {
         if (job == null) return;
 
         if (activeWorkers != null && !activeWorkers.isEmpty()) {
-            List<Integer> slices = ComputeCapabilityEngine.partitionFrames(job.getTotalFrames(), activeWorkers);
-            job.sliceIntoCustomRanges(slices);
-            System.out.printf("[JOB-MANAGER] Sliced Job [%s] into %d capability-weighted ranges: %s\n",
-                job.getJobId(), slices.size(), slices);
+            int numWorkers = activeWorkers.size();
+            int totalFrames = job.getTotalFrames();
+            // If totalFrames is large enough relative to worker count, chunk into micro-batches
+            // so faster nodes pull work continuously without waiting on stragglers
+            if (totalFrames > numWorkers * 2) {
+                int chunkSize = Math.max(2, Math.min(10, (int) Math.ceil((double) totalFrames / (numWorkers * 3))));
+                job.sliceIntoFrameRanges(chunkSize);
+            } else {
+                List<Integer> slices = ComputeCapabilityEngine.partitionFrames(job.getTotalFrames(), activeWorkers);
+                job.sliceIntoCustomRanges(slices);
+            }
+            System.out.printf("[JOB-MANAGER] Sliced Job [%s] into %d capability-weighted sub-tasks.\n",
+                job.getJobId(), job.getSubTaskCount());
         } else if (job.getSubTaskCount() == 0) {
             job.sliceIntoFrameRanges(25);
         }
@@ -78,6 +100,9 @@ public class JobManager {
         jobRegistry.put(job.getJobId(), job);
         pendingJobQueue.add(job);
         System.out.println("[JOB-MANAGER] Enqueued job [" + job.getJobId() + "] with " + job.getSubTaskCount() + " sub-tasks.");
+        if (scheduler != null) {
+            scheduler.triggerSchedule();
+        }
     }
 
     /**
@@ -135,16 +160,29 @@ public class JobManager {
      * @param completed true if task completed successfully, false if failed.
      */
     public void updateJobProgress(String jobId, String taskId, boolean completed) {
+        updateJobProgress(jobId, taskId, completed, 0);
+    }
+
+    /**
+     * Updates sub-task execution status and marks the job COMPLETED when all sub-tasks finish.
+     *
+     * @param jobId The parent job identifier.
+     * @param taskId The sub-task identifier.
+     * @param completed true if task completed successfully, false if failed.
+     * @param durationMs Task execution duration in milliseconds.
+     */
+    public void updateJobProgress(String jobId, String taskId, boolean completed, long durationMs) {
         Job job = jobRegistry.get(jobId);
         if (job == null) return;
 
         if (completed) {
-            boolean allDone = job.markSubTaskCompleted(taskId);
-            System.out.printf("[JOB-MANAGER] Job [%s] task [%s] COMPLETED (Progress: %.1f%%)\n",
-                jobId, taskId, job.getProgressPercentage());
+            boolean allDone = job.markSubTaskCompleted(taskId, durationMs);
+            System.out.printf("[JOB-MANAGER] Job [%s] task [%s] COMPLETED in %s (Progress: %.1f%%)\n",
+                jobId, taskId, Job.formatDuration(durationMs > 0 ? durationMs : 0), job.getProgressPercentage());
 
             if (allDone) {
-                System.out.println("[JOB-MANAGER] ★★★ Job [" + jobId + "] FULLY COMPLETED ★★★");
+                System.out.printf("[JOB-MANAGER] ★★★ Job [%s] FULLY COMPLETED in %s (Wall Clock) ★★★\n",
+                    jobId, job.getFormattedWallClockDuration());
                 if (currentActiveJob != null && currentActiveJob.getJobId().equals(jobId)) {
                     currentActiveJob = null;
                 }
@@ -175,12 +213,13 @@ public class JobManager {
             // Task failed - requeue for retry up to 3 times
             for (Job.SubTask task : job.getSubTasks()) {
                 if (task.getTaskId().equals(taskId)) {
-                    task.incrementRetryCount();
-                    if (task.getRetryCount() <= 3) {
+                    int nextAttempt = task.getRetryCount() + 1;
+                    if (nextAttempt <= 3) {
                         System.out.printf("[JOB-MANAGER-WARN] Task [%s] failed (Attempt %d/3). Re-queuing for retry...\n",
-                            taskId, task.getRetryCount());
+                            taskId, nextAttempt);
                         job.requeueSubTask(task);
                     } else {
+                        task.incrementRetryCount();
                         System.out.printf("[JOB-MANAGER-ERR] ❌ Task [%s] failed permanently after %d retries. Halting job.\n",
                             taskId, task.getRetryCount());
                         task.setStatus(Job.SubTaskStatus.FAILED);
@@ -189,6 +228,9 @@ public class JobManager {
                     break;
                 }
             }
+        }
+        if (scheduler != null) {
+            scheduler.triggerSchedule();
         }
     }
 

@@ -83,10 +83,23 @@ public class ResultCollector {
                 }
             }
 
-            // 1. Notify JobManager of successful task completion
-            jobManager.updateJobProgress(jobId, taskId, true);
+            // 1. Calculate authentic rendered frames count for this task
+            int framesRendered = 0;
+            Job job = jobManager.getJob(jobId);
+            if (job != null) {
+                Job.SubTask st = job.getSubTask(taskId);
+                if (st != null) {
+                    framesRendered = Math.max(1, st.getEndFrame() - st.getStartFrame() + 1);
+                }
+            }
 
-            // 2. Free worker state back to IDLE
+            // 2. Notify JobManager of successful task completion with execution duration
+            jobManager.updateJobProgress(jobId, taskId, true, result.getDurationMs());
+
+            // 3. Update worker statistics with authentic frame count and duration
+            workerRegistry.recordTaskCompletion(workerId, framesRendered, result.getDurationMs(), true);
+
+            // 4. Free worker state back to IDLE
             freeWorker(workerId);
 
             return savedPath;
@@ -96,7 +109,10 @@ public class ResultCollector {
                 taskId, workerId, result.getErrorMessage());
 
             // Re-queue task in JobManager for another worker
-            jobManager.updateJobProgress(jobId, taskId, false);
+            jobManager.updateJobProgress(jobId, taskId, false, 0);
+
+            // Record failure in worker registry
+            workerRegistry.recordTaskCompletion(workerId, 0, 0, false);
 
             // Free worker back to IDLE
             freeWorker(workerId);
@@ -118,9 +134,16 @@ public class ResultCollector {
                     worker.setCurrentJobId(null);
                     worker.setCurrentTaskId(null);
                     worker.setAssignedFrameRange(null);
+                    worker.setCurrentRenderFrame(0);
+                    worker.setCurrentRenderProgress(0.0);
+                    worker.setTotalRenderFrames(0);
                 }
                 break;
             }
+        }
+        // Immediately notify JobManager/Scheduler that a worker is free
+        if (jobManager != null && jobManager.getScheduler() != null) {
+            jobManager.getScheduler().triggerSchedule();
         }
     }
 

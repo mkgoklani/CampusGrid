@@ -661,6 +661,13 @@
 
             <div class="form-group" style="margin-top: 10px;">
                 <label class="checkbox-label">
+                    <input type="checkbox" id="modal-work-stealing" checked>
+                    <span>⚡ <strong>Enable Dynamic Work Redistribution (Work Stealing)</strong>: Allow faster idle nodes to take over remaining unrendered frames from slower or lagging nodes to prevent bottlenecks.</span>
+                </label>
+            </div>
+
+            <div class="form-group" style="margin-top: 6px;">
+                <label class="checkbox-label">
                     <input type="checkbox" id="modal-cleanup-frames" checked>
                     <span>Clean up raw frames after video assembly (Delete individual <code>.png</code> files once <code>.mp4</code> is ready)</span>
                 </label>
@@ -1013,12 +1020,12 @@
             const endFrame = parseInt(document.getElementById('modal-end-frame').value || '50');
             const total = Math.max(1, endFrame - startFrame + 1);
             const nodes = Math.max(1, activeWorkersCount);
-            const framesPerNode = Math.ceil(total / nodes);
-            const slices = Math.ceil(total / framesPerNode);
+            const chunkSize = total > (nodes * 2) ? Math.max(2, Math.min(10, Math.ceil(total / (nodes * 3)))) : Math.ceil(total / nodes);
+            const slices = Math.ceil(total / chunkSize);
 
             document.getElementById('auto-calc-notice').innerHTML = 
-                `Auto-balance: ${total} frames &divide; ${nodes} connected node(s) = <strong>${framesPerNode} frames / node (${slices} slice${slices > 1 ? 's' : ''})</strong>`;
-            document.getElementById('modal-chunk-size').value = framesPerNode;
+                `Auto-balance: ${total} frames &divide; ${nodes} connected node(s) = <strong>~${chunkSize} frames / task (${slices} pipelined tasks)</strong>`;
+            document.getElementById('modal-chunk-size').value = chunkSize;
         }
 
         function handleFilePicked(e) {
@@ -1099,6 +1106,7 @@
             const framesPerTask = autoBalance ? 0 : parseInt(document.getElementById('modal-chunk-size').value || '25');
             const engine = document.getElementById('modal-render-engine').value;
             const cleanUp = document.getElementById('modal-cleanup-frames').checked;
+            const workStealing = document.getElementById('modal-work-stealing').checked;
 
             const totalFrames = Math.max(1, endFrame - startFrame + 1);
 
@@ -1111,6 +1119,7 @@
                 totalFrames: totalFrames,
                 framesPerTask: framesPerTask,
                 cleanUpFrames: cleanUp,
+                workStealing: workStealing,
                 renderEngine: engine
             };
 
@@ -1208,6 +1217,8 @@
                                 <strong style="font-size: 15.5px; color: #111;">${job.jobName || job.jobId}</strong>
                                 <div style="font-size: 11.5px; color: var(--text-muted); font-family: 'JetBrains Mono', monospace; margin-top: 3px;">
                                     Scene: <strong>${blendName}</strong> &bull; #${job.jobId}
+                                    ${job.requiredBlenderVersion && job.requiredBlenderVersion !== 'Unknown' ? `&bull; <span style="background: rgba(234,118,0,0.1); color: #c25e00; padding: 1px 5px; border-radius: 4px; font-weight: 600;" title="Binary Header Detected Required Version">v${job.requiredBlenderVersion}</span>` : ''}
+                                    ${job.workStealingEnabled ? `&bull; <span style="background: rgba(0,180,216,0.12); color: #0077b6; padding: 1px 5px; border-radius: 4px; font-weight: 600;" title="Dynamic Work Redistribution is enabled for straggler mitigation">⚡ Auto-Redistribution</span>` : ''}
                                 </div>
                             </div>
                         </div>
@@ -1229,6 +1240,35 @@
                         <span><strong>${percentage}%</strong> Complete (${frameCount} / ${totalF} Frames Rendered)</span>
                         <span>${job.completedTasks} / ${job.totalTasks} Slices</span>
                     </div>
+
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding: 7px 12px; background: rgba(0,0,0,0.035); border: 1px solid rgba(0,0,0,0.05); border-radius: 6px; font-size: 12px;">
+                        <div>
+                            <span style="color: var(--text-muted);">⏱️ Total Duration:</span>
+                            <strong style="color: #111; margin-left: 4px; font-size: 12.5px;">${job.formattedWallClockDuration || 'N/A'}</strong>
+                            <span style="color: #777; font-size: 11px; margin-left: 6px;">(Wall Clock) &bull; Compute Work: <strong>${job.formattedComputeDuration || 'N/A'}</strong></span>
+                        </div>
+                        <div style="font-size: 11px; font-weight: 600; color: var(--text-muted);">
+                            ${(job.status === 'COMPLETED' ? '<span style="color: var(--accent-green);">✓ All Nodes Finished</span>' : (job.status === 'RUNNING' ? '<span style="color: var(--accent-blue);">Rendering Active</span>' : ''))}
+                        </div>
+                    </div>
+
+                    ${job.nodeContributions && job.nodeContributions.length > 0 ? `
+                        <div style="margin-top: 9px; padding: 8px 10px; background: rgba(0,0,0,0.02); border-radius: 6px; border: 1px dashed rgba(0,0,0,0.08);">
+                            <div style="font-weight: 700; color: #555; margin-bottom: 5px; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.6px; display: flex; justify-content: space-between;">
+                                <span>Per-Node Execution Breakdown</span>
+                                <span>${job.nodeContributions.length} Node(s)</span>
+                            </div>
+                            <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+                                ${job.nodeContributions.map(n => `
+                                    <div style="background: white; border: 1px solid rgba(0,0,0,0.1); padding: 4px 8px; border-radius: 5px; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; box-shadow: 0 1px 2px rgba(0,0,0,0.04);">
+                                        <span style="color: #444;">🖥️ <strong>${escapeHtml(n.workerId)}</strong>:</span>
+                                        <strong style="color: #0066cc;">${n.formattedDuration}</strong>
+                                        <span style="color: #666; font-size: 10.5px;">(${n.frames} frames &bull; ${n.fps} FPS)</span>
+                                    </div>
+                                `).join('')}
+                            </div>
+                        </div>
+                    ` : ''}
                 `;
                 container.appendChild(jobCard);
             });
@@ -1354,8 +1394,9 @@
                 } else if (worker.blenderInstalled) {
                     blenderBadge = `
                         <div style="display: flex; flex-direction: column; gap: 3px;">
-                            <div style="display: flex; align-items: center; gap: 6px;">
+                            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                                 <span class="badge-pill installed">Installed (${worker.blenderVersion || 'Active'})</span>
+                                ${worker.hasBlenderArchive ? `<span class="badge-pill" style="background: rgba(14, 165, 233, 0.15); color: #0284c7; border: 1px solid rgba(14, 165, 233, 0.3); font-size: 9.5px; padding: 1px 5px; border-radius: 4px; font-weight: 700;" title="LAN P2P Seeder active on Port ${worker.peerPort || 8085} - Sharing Blender files directly with peer nodes">⚡ P2P Seeder</span>` : ''}
                             </div>
                             <div style="display: flex; align-items: center; gap: 4px; margin-top: 2px;">
                                 <select id="blender-ver-${worker.workerId}" class="form-control" style="padding: 1px 4px; font-size: 10.5px; height: 22px; width: 92px; border-radius: 4px; border: 1px solid rgba(0,0,0,0.15);" title="Select target Blender version to update or switch">
@@ -1383,10 +1424,18 @@
                     ? `<div style="margin-top: 2px;"><span style="font-size: 9.5px; font-weight: 700; color: #b45309; background: rgba(245,158,11,0.14); padding: 1px 5px; border-radius: 3px; border: 1px solid rgba(245,158,11,0.25);">v${worker.agentVersion || '1.0.0'} (Syncing)</span></div>`
                     : `<div style="margin-top: 2px;"><span style="font-size: 9.5px; font-weight: 700; color: var(--accent-green); background: rgba(46,125,50,0.08); padding: 1px 5px; border-radius: 3px;">v${worker.agentVersion || '1.0.1'}</span></div>`;
 
+                const scoreBadge = `<div style="margin-top: 3px;"><span style="font-size: 9.5px; font-weight: 700; color: #7b1fa2; background: rgba(123,31,162,0.1); padding: 1px 5px; border-radius: 3px;" title="Intelligent Predictive Capability Score: ${worker.predictiveScore || '1.0'}">Score: ${worker.predictiveScore || '1.00'} ★</span></div>`;
+
+                const evictionBadge = (worker.evictionCount > 0)
+                    ? `<div style="margin-top: 2px;"><span style="font-size: 9px; font-weight: 700; color: var(--accent-orange);" title="${worker.evictionCount} historical student eviction(s)">⚠️ ${worker.evictionCount} Eviction(s)</span></div>`
+                    : '';
+
                 row.innerHTML = `
                     <td>
                         <div style="font-weight: 600; font-family: 'JetBrains Mono', monospace; font-size: 12px;">${worker.workerId}</div>
                         ${versionBadge}
+                        ${scoreBadge}
+                        ${evictionBadge}
                     </td>
                     <td>
                         <div style="font-weight: 600; font-size: 12px; color: var(--text-main);">${osLabel}</div>

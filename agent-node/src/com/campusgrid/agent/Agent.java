@@ -75,6 +75,14 @@ public class Agent {
         }
         com.campusgrid.agent.os.SystemPreflight.runPreflight(autoProvision);
 
+        // 0.1 Start Local P2P Blender Archive Seeder
+        try {
+            com.campusgrid.agent.network.AgentPeerServer.start();
+            Runtime.getRuntime().addShutdownHook(new Thread(com.campusgrid.agent.network.AgentPeerServer::stop, "PeerServer-ShutdownHook"));
+        } catch (Exception e) {
+            System.err.println("[AGENT-WARN] Could not start AgentPeerServer: " + e.getMessage());
+        }
+
         String masterIp = null;
         int port = MasterConnection.MASTER_PORT;
 

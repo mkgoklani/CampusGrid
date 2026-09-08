@@ -1,6 +1,7 @@
 import java.io.*;
 import java.net.*;
 import java.nio.file.Paths;
+import java.util.*;
 import java.util.concurrent.*;
 import com.campusgrid.core.*;
 
@@ -61,6 +62,7 @@ public class MasterNodeApplication {
 
         // 2. Initialize Schedulers, Watchdogs, and LAN Discovery Beacon
         this.scheduler = new BasicScheduler(jobManager, workerRegistry, 500);
+        this.jobManager.setScheduler(this.scheduler);
         this.heartbeatMonitor = new HeartbeatMonitor(workerRegistry, jobManager, 15000, 5000);
         this.discoveryBeacon = new MasterDiscoveryBeacon(agentTcpPort, dashboardHttpPort);
 
@@ -257,7 +259,6 @@ public class MasterNodeApplication {
             Class<?> clazz = resultObj.getClass();
             String jobId = (String) clazz.getMethod("getJobId").invoke(resultObj);
             String status = (String) clazz.getMethod("getStatus").invoke(resultObj);
-            boolean success = "SUCCESS".equalsIgnoreCase(status) || "CANCELLED".equalsIgnoreCase(status);
 
             // Dynamically query zip frames via reflection
             byte[] zippedData = null;
@@ -270,6 +271,15 @@ public class MasterNodeApplication {
                 unzipFrames(jobId, zippedData);
             }
 
+            // CRITICAL: Intermediate live streamed frame ("CHUNK") from worker.
+            // Frames are unzipped to output dir for live dashboard preview.
+            // Do NOT complete, fail, or requeue the task or free the worker!
+            if ("CHUNK".equalsIgnoreCase(status)) {
+                return;
+            }
+
+            boolean success = "SUCCESS".equalsIgnoreCase(status) || "CANCELLED".equalsIgnoreCase(status);
+
             String taskId = null;
             try {
                 taskId = (String) clazz.getMethod("getTaskId").invoke(resultObj);
@@ -278,11 +288,22 @@ public class MasterNodeApplication {
                 taskId = worker.getCurrentTaskId() != null ? worker.getCurrentTaskId() : (jobId + "_T001");
             }
 
-            System.out.printf("[RECEIVER] RenderResult for Job [%s] Task [%s] from [%s]: %s (Extracted frame payload)\n",
-                jobId, taskId, workerId, status);
+            long renderDuration = 0;
+            try {
+                renderDuration = (long) clazz.getMethod("getRenderDuration").invoke(resultObj);
+            } catch (Exception ignored) {}
+
+            int framesCount = 0;
+            try {
+                List<?> paths = (List<?>) clazz.getMethod("getRenderedFramePaths").invoke(resultObj);
+                if (paths != null) framesCount = paths.size();
+            } catch (Exception ignored) {}
+
+            System.out.printf("[RECEIVER] RenderResult for Job [%s] Task [%s] from [%s]: %s (Duration: %dms, Frames: %d)\n",
+                jobId, taskId, workerId, status, renderDuration, framesCount);
 
             TaskResultPayload resultPayload = new TaskResultPayload(
-                jobId, taskId, success, new byte[0], success ? null : "Render status: " + status
+                jobId, taskId, success, new byte[0], success ? null : "Render status: " + status, renderDuration
             );
             resultCollector.handleTaskResult(workerId, resultPayload);
         } catch (Exception e) {
@@ -386,6 +407,10 @@ public class MasterNodeApplication {
                 int temp = 36;
                 double cpu = 0.0;
                 double ram = 50.0;
+                long ramTotal = 0;
+                long ramFree = 0;
+                int cpuCores = 0;
+                int cpuThreads = 0;
                 String os = null;
                 String cpuModel = null;
                 String cpuArch = null;
@@ -398,6 +423,8 @@ public class MasterNodeApplication {
                 double installPct = -1.0;
                 double renderPct = -1.0;
                 String installMsg = null;
+                int peerPort = 0;
+                Boolean hasArchive = null;
 
                 String agentVer = null;
                 int agentBuild = 0;
@@ -417,6 +444,14 @@ public class MasterNodeApplication {
                     } else if (part.startsWith("RAM:")) {
                         String r = part.substring(4).replace("%", "").trim();
                         ram = Double.parseDouble(r);
+                    } else if (part.startsWith("RAM_TOTAL_MB:")) {
+                        try { ramTotal = Long.parseLong(part.substring(13).trim()); } catch (Exception ignored) {}
+                    } else if (part.startsWith("RAM_FREE_MB:")) {
+                        try { ramFree = Long.parseLong(part.substring(12).trim()); } catch (Exception ignored) {}
+                    } else if (part.startsWith("CPU_CORES:")) {
+                        try { cpuCores = Integer.parseInt(part.substring(10).trim()); } catch (Exception ignored) {}
+                    } else if (part.startsWith("CPU_THREADS:")) {
+                        try { cpuThreads = Integer.parseInt(part.substring(12).trim()); } catch (Exception ignored) {}
                     } else if (part.startsWith("OS:")) {
                         os = part.substring(3).trim();
                     } else if (part.startsWith("CPU_MODEL:")) {
@@ -436,6 +471,10 @@ public class MasterNodeApplication {
                         blenderInstalled = !"Unknown".equalsIgnoreCase(blenderVer) 
                             && !blenderVer.toLowerCase().contains("softwareengine") 
                             && !blenderVer.isEmpty();
+                    } else if (part.startsWith("PEER_PORT:")) {
+                        try { peerPort = Integer.parseInt(part.substring(10).trim()); } catch (Exception ignored) {}
+                    } else if (part.startsWith("HAS_ARCHIVE:")) {
+                        hasArchive = Boolean.parseBoolean(part.substring(12).trim());
                     } else if (part.startsWith("INSTALL:")) {
                         String ip = part.substring(8).replace("%", "").trim();
                         try {
@@ -453,11 +492,16 @@ public class MasterNodeApplication {
                 workerRegistry.updateTelemetry(workerId, temp, cpu, ram);
                 if (agentVer != null) worker.setAgentVersion(agentVer);
                 if (agentBuild > 0) worker.setAgentBuildNumber(agentBuild);
+                if (peerPort > 0) worker.setPeerPort(peerPort);
+                if (hasArchive != null) worker.setHasBlenderArchive(hasArchive);
                 if (os != null || blenderVer != null || installPct >= 0 || installMsg != null) {
                     workerRegistry.updateEnvironment(workerId, os, blenderInstalled, blenderVer, installPct, installMsg);
                 }
                 if (cpuModel != null || cpuArch != null || gpuModel != null || gpuCompute != null || gpuAvail != null || useGpu != null) {
                     workerRegistry.updateHardwareSpecs(workerId, cpuModel, cpuArch, gpuModel, gpuCompute, gpuAvail, useGpu);
+                }
+                if (ramTotal > 0 || ramFree > 0 || cpuCores > 0 || cpuThreads > 0) {
+                    workerRegistry.updateAdvancedTelemetry(workerId, ramTotal, ramFree, cpuCores, cpuThreads);
                 }
                 if (agentVer != null || agentBuild > 0) {
                     checkAndTriggerAgentUpdate(worker, agentVer, agentBuild);
@@ -482,8 +526,8 @@ public class MasterNodeApplication {
                 }
             } catch (Exception ignored) {}
         } else if ("EVICTED".equals(raw)) {
+            workerRegistry.recordEviction(workerId);
             workerRegistry.handleWorkerFailure(workerId, jobManager);
-            workerRegistry.updateStatus(workerId, WorkerStatus.EVICTED);
         }
     }
 

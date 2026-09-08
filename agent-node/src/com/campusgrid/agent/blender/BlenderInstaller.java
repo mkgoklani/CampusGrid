@@ -149,6 +149,58 @@ public class BlenderInstaller {
         return url.substring(idx + 8, end).trim();
     }
 
+    public static class DownloadTargets {
+        public final String primaryUrl;
+        public final String fallbackUrl;
+        public final boolean isPeerUrl;
+
+        public DownloadTargets(String primaryUrl, String fallbackUrl, boolean isPeerUrl) {
+            this.primaryUrl = primaryUrl;
+            this.fallbackUrl = fallbackUrl;
+            this.isPeerUrl = isPeerUrl;
+        }
+    }
+
+    public static DownloadTargets parseDownloadTargets(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            return new DownloadTargets("", null, false);
+        }
+        String primary = rawUrl.trim();
+        String fallback = null;
+        if (primary.contains("&fallback=")) {
+            int idx = primary.indexOf("&fallback=");
+            fallback = primary.substring(idx + 10);
+            primary = primary.substring(0, idx);
+            try {
+                fallback = java.net.URLDecoder.decode(fallback, java.nio.charset.StandardCharsets.UTF_8);
+            } catch (Exception ignored) {}
+        }
+        boolean isPeer = primary.contains(":8085") || primary.contains(":8086") || primary.contains(":8087") || (fallback != null && !fallback.isEmpty());
+        return new DownloadTargets(primary, fallback, isPeer);
+    }
+
+    public static boolean downloadWithPeerRetry(String peerUrl, File destFile, ProgressCallback callback, double startPct, double endPct) {
+        int maxAttempts = 10;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            boolean ok = downloadFileWithProgress(peerUrl, destFile, callback, startPct, endPct);
+            if (ok && destFile.exists() && destFile.length() > 10_000_000) {
+                return true;
+            }
+            if (attempt < maxAttempts) {
+                if (callback != null) {
+                    callback.onProgress(startPct, String.format("Waiting for LAN Peer seeder to prepare archive (attempt %d/%d)...", attempt, maxAttempts));
+                }
+                try {
+                    Thread.sleep(3000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
 
     private static boolean installOnMac(String downloadUrl, ProgressCallback callback) {
         // Stage 1: Try Master Node local download URL if provided
@@ -254,12 +306,19 @@ public class BlenderInstaller {
             boolean isArm = System.getProperty("os.arch").toLowerCase().contains("aarch64") 
                          || System.getProperty("os.arch").toLowerCase().contains("arm");
 
+            DownloadTargets targets = parseDownloadTargets(downloadUrl);
             List<String> urlsToTry = new ArrayList<>();
-            if (downloadUrl != null && !downloadUrl.trim().isEmpty()) {
-                String fullUrl = downloadUrl.contains("?") 
-                    ? downloadUrl + "&arch=" + (isArm ? "arm64" : "x64") 
-                    : downloadUrl + "?arch=" + (isArm ? "arm64" : "x64");
+            if (!targets.primaryUrl.isEmpty()) {
+                String fullUrl = targets.primaryUrl.contains("?") 
+                    ? targets.primaryUrl + "&arch=" + (isArm ? "arm64" : "x64") 
+                    : targets.primaryUrl + "?arch=" + (isArm ? "arm64" : "x64");
                 urlsToTry.add(fullUrl);
+            }
+            if (targets.fallbackUrl != null && !targets.fallbackUrl.isEmpty()) {
+                String fullFallback = targets.fallbackUrl.contains("?") 
+                    ? targets.fallbackUrl + "&arch=" + (isArm ? "arm64" : "x64") 
+                    : targets.fallbackUrl + "?arch=" + (isArm ? "arm64" : "x64");
+                urlsToTry.add(fullFallback);
             }
 
             String reqVer = extractVersionParam(downloadUrl);
@@ -297,6 +356,7 @@ public class BlenderInstaller {
 
                 if (downloaded) {
                     System.out.println("[INSTALLER] ✓ Successfully fetched Blender DMG from: " + url);
+                    com.campusgrid.agent.network.AgentPeerServer.notifyArchiveDownloaded(dmgFile);
                     break;
                 }
             }
@@ -384,14 +444,29 @@ public class BlenderInstaller {
         if (!tarFile.getParentFile().exists()) tarFile.getParentFile().mkdirs();
 
         boolean downloaded = false;
+        DownloadTargets targets = parseDownloadTargets(downloadUrl);
 
-        // Stage 1: Try Master Node direct URL
-        if (downloadUrl != null && !downloadUrl.trim().isEmpty()) {
-            System.out.println("[INSTALLER] Linux Stage 1: Downloading from Master Node: " + downloadUrl);
-            if (callback != null) callback.onProgress(10.0, "Downloading Blender archive from Master Node...");
-            downloaded = downloadFileWithProgress(downloadUrl, tarFile, callback, 10.0, 65.0);
+        // Stage 1: Try Primary (LAN Peer or Master Node)
+        if (!targets.primaryUrl.isEmpty()) {
+            if (targets.isPeerUrl) {
+                System.out.println("[INSTALLER] Linux Stage 1: Downloading from LAN Peer: " + targets.primaryUrl);
+                if (callback != null) callback.onProgress(10.0, "Downloading Blender archive from LAN Peer Node...");
+                downloaded = downloadWithPeerRetry(targets.primaryUrl, tarFile, callback, 10.0, 65.0);
+            } else {
+                System.out.println("[INSTALLER] Linux Stage 1: Downloading from Master Node: " + targets.primaryUrl);
+                if (callback != null) callback.onProgress(10.0, "Downloading Blender archive from Master Node...");
+                downloaded = downloadFileWithProgress(targets.primaryUrl, tarFile, callback, 10.0, 65.0);
+            }
+
+            // Fallback to Master Node if peer download failed
+            if (!downloaded && targets.fallbackUrl != null && !targets.fallbackUrl.isEmpty()) {
+                System.out.println("[INSTALLER-WARN] LAN Peer download failed. Falling back to Master Node: " + targets.fallbackUrl);
+                if (callback != null) callback.onProgress(12.0, "LAN Peer unavailable. Downloading from Master Node...");
+                downloaded = downloadFileWithProgress(targets.fallbackUrl, tarFile, callback, 12.0, 65.0);
+            }
+
             if (!downloaded) {
-                System.out.println("[INSTALLER-WARN] Master Node download failed. Falling back to official CDN...");
+                System.out.println("[INSTALLER-WARN] Master Node / Peer download failed. Falling back to official CDN...");
             }
         }
 
@@ -421,6 +496,7 @@ public class BlenderInstaller {
 
         // Extraction
         if (downloaded && tarFile.exists() && tarFile.length() > 10_000_000) {
+            com.campusgrid.agent.network.AgentPeerServer.notifyArchiveDownloaded(tarFile);
             try {
                 if (callback != null) callback.onProgress(70.0, "Extracting portable Blender (may take several minutes)...");
                 BlenderUtils.executeCommandWithTimeout(300, "tar", "-xf", tarFile.getAbsolutePath(), "-C", binDir.getAbsolutePath(), "--strip-components=1");
@@ -482,14 +558,29 @@ public class BlenderInstaller {
         if (!zipFile.getParentFile().exists()) zipFile.getParentFile().mkdirs();
 
         boolean downloaded = false;
+        DownloadTargets targets = parseDownloadTargets(downloadUrl);
 
-        // Stage 1: Try Master Node direct URL
-        if (downloadUrl != null && !downloadUrl.trim().isEmpty()) {
-            System.out.println("[INSTALLER] Windows Stage 1: Downloading from Master Node: " + downloadUrl);
-            if (callback != null) callback.onProgress(10.0, "Downloading Blender ZIP from Master Node...");
-            downloaded = downloadFileWithProgress(downloadUrl, zipFile, callback, 10.0, 75.0);
+        // Stage 1: Try Primary (LAN Peer or Master Node)
+        if (!targets.primaryUrl.isEmpty()) {
+            if (targets.isPeerUrl) {
+                System.out.println("[INSTALLER] Windows Stage 1: Downloading from LAN Peer: " + targets.primaryUrl);
+                if (callback != null) callback.onProgress(10.0, "Downloading Blender ZIP from LAN Peer Node...");
+                downloaded = downloadWithPeerRetry(targets.primaryUrl, zipFile, callback, 10.0, 75.0);
+            } else {
+                System.out.println("[INSTALLER] Windows Stage 1: Downloading from Master Node: " + targets.primaryUrl);
+                if (callback != null) callback.onProgress(10.0, "Downloading Blender ZIP from Master Node...");
+                downloaded = downloadFileWithProgress(targets.primaryUrl, zipFile, callback, 10.0, 75.0);
+            }
+
+            // Fallback to Master Node if peer download failed
+            if (!downloaded && targets.fallbackUrl != null && !targets.fallbackUrl.isEmpty()) {
+                System.out.println("[INSTALLER-WARN] LAN Peer download failed. Falling back to Master Node: " + targets.fallbackUrl);
+                if (callback != null) callback.onProgress(12.0, "LAN Peer unavailable. Downloading from Master Node...");
+                downloaded = downloadFileWithProgress(targets.fallbackUrl, zipFile, callback, 12.0, 75.0);
+            }
+
             if (!downloaded) {
-                System.out.println("[INSTALLER-WARN] Master Node download failed. Falling back to official CDN...");
+                System.out.println("[INSTALLER-WARN] Master Node / Peer download failed. Falling back to official CDN...");
             }
         }
 
@@ -518,6 +609,7 @@ public class BlenderInstaller {
         }
 
         if (downloaded && zipFile.exists() && zipFile.length() > 10_000_000) {
+            com.campusgrid.agent.network.AgentPeerServer.notifyArchiveDownloaded(zipFile);
             try {
                 if (callback != null) callback.onProgress(80.0, "Extracting portable Blender...");
                 extractZip(zipFile, binDir);
